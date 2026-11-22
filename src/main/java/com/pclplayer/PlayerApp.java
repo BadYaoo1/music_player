@@ -2970,6 +2970,7 @@ public class PlayerApp extends Application {
         wrapper.setOnMouseClicked(e -> {
             System.out.println("[playlist] 选择视频: " + video.title + " (" + video.bvid + ")");
             currentBvid = video.bvid;
+            bindQueueFromView(video);
             setCoverImage(null);
             loadAndSetCover(video.bvid);
             applyLeftTitle(video.bvid, video.title);
@@ -3070,9 +3071,54 @@ public class PlayerApp extends Application {
 
     private String currentBvid = null;
 
+    /** 当前正在播放的歌单队列：开始播放时固定，用户去歌单页切换收藏夹不影响连播/上一首/下一首 */
+    private List<FavVideo> playingQueue = null;
+
+    private void bindPlayingQueue(FavVideo video) {
+        if (video == null) return;
+        // 队列里已经有这首歌 → 保持原队列（连播过程中不要被重建）
+        if (playingQueue != null) {
+            for (FavVideo fv : playingQueue) {
+                if (fv.bvid.equals(video.bvid)) return;
+            }
+        }
+        // 否则找出这首歌所属的收藏夹列表
+        for (List<FavVideo> list : folderVideoCache.values()) {
+            if (list == null) continue;
+            for (FavVideo fv : list) {
+                if (fv.bvid.equals(video.bvid)) { playingQueue = list; return; }
+            }
+        }
+        List<FavVideo> cur = getCurrentPlaylist();
+        if (cur != null) playingQueue = cur;
+    }
+
+    /** 用户点歌开始播放：以当前展示的收藏夹列表作为播放队列（之后切收藏夹不影响连播） */
+    private void bindQueueFromView(FavVideo video) {
+        List<FavVideo> cur = getCurrentPlaylist();
+        if (cur != null) {
+            for (FavVideo fv : cur) {
+                if (fv.bvid.equals(video.bvid)) { playingQueue = cur; return; }
+            }
+        }
+        playingQueue = null;
+        bindPlayingQueue(video);
+    }
+
+    /** 连播/切歌用的队列：优先用播放开始时固定的队列 */
+    private List<FavVideo> getPlayingQueue() {
+        if (playingQueue != null && currentBvid != null) {
+            for (FavVideo fv : playingQueue) {
+                if (fv.bvid.equals(currentBvid)) return playingQueue;
+            }
+        }
+        return getCurrentPlaylist();
+    }
+
     private void playCurrentBvid(FavVideo video) {
         if (video == null || audioPlayer == null) return;
         currentBvid = video.bvid;
+        bindPlayingQueue(video);
         loadAndSetCover(video.bvid);
         applyLeftTitle(video.bvid, video.title);
         currentFavVideo = video;
@@ -3109,7 +3155,7 @@ public class PlayerApp extends Application {
     }
 
     private void prevSong() {
-        List<FavVideo> videos = getCurrentPlaylist();
+        List<FavVideo> videos = getPlayingQueue();
         if (videos != null) {
             int idx = 0;
             for (int i = 0; i < videos.size(); i++) {
@@ -3126,7 +3172,7 @@ public class PlayerApp extends Application {
     /** 预取下一首（随机模式下再额外备一首随机候选），让切歌几乎无加载延迟，性能友好 */
     private void prefetchNext() {
         if (audioPlayer == null) return;
-        List<FavVideo> videos = getCurrentPlaylist();
+        List<FavVideo> videos = getPlayingQueue();
         if (videos == null || videos.isEmpty()) return;
         int idx = -1;
         for (int i = 0; i < videos.size(); i++) {
@@ -3143,7 +3189,7 @@ public class PlayerApp extends Application {
     }
 
     private void nextSong() {
-        List<FavVideo> videos = getCurrentPlaylist();
+        List<FavVideo> videos = getPlayingQueue();
         if (videos != null) {
             int idx = 0;
             for (int i = 0; i < videos.size(); i++) {
@@ -3169,7 +3215,7 @@ public class PlayerApp extends Application {
             }
         }
 
-        List<FavVideo> videos = getCurrentPlaylist();
+        List<FavVideo> videos = getPlayingQueue();
         if (videos == null || videos.isEmpty()) {
             setPlayIcon(false);
             return;
@@ -4141,6 +4187,7 @@ public class PlayerApp extends Application {
         wrapper.setOnMouseClicked(e -> {
             System.out.println("[fav] 选择视频: " + video.title + " (" + video.bvid + ")");
             currentBvid = video.bvid;
+            bindQueueFromView(video);
             loadAndSetCover(video.bvid);
             applyLeftTitle(video.bvid, video.title);
             currentFavVideo = video;
@@ -5802,24 +5849,60 @@ public class PlayerApp extends Application {
 
     /** 打开原生 Folia：起 HttpServer serving dist + /api/state 喂数据 + Desktop.browse 打开浏览器 */
     private void openFoliaFullscreen() {
-        javafx.application.Platform.runLater(() -> {
-            try {
-                // 1) 优先用开发路径：folia-extracted/folia-major-main/dist/（source build，无需 copy）
-                //    找不到再 fallback 到 resources/folia-dist
-                File distDir = new File("folia-extracted", "folia-major-main/dist");
-                if (!distDir.exists()) {
-                    // fallback：resources 目录
-                    distDir = copyResourceDirToTemp("/folia-dist");
+        if (!javafx.application.Platform.isFxApplicationThread()) {
+            javafx.application.Platform.runLater(this::openFoliaFullscreen);
+            return;
+        }
+        foliaLog("open requested, cwd=" + new File(".").getAbsolutePath());
+        try {
+            // 1) 优先用开发路径：folia-extracted/folia-major-main/dist/（source build，无需 copy）
+            File devDist = new File("folia-extracted", "folia-major-main/dist");
+            if (devDist.exists()) {
+                continueFoliaStartup(devDist);
+                return;
+            }
+            // 打包版：解到 ~/.pcl-player/folia-dist，只解一次
+            final File stable = new File(System.getProperty("user.home"), ".pcl-player/folia-dist");
+            if (new File(stable, "index.html").exists()) {
+                foliaLog("reuse dist → " + stable);
+                continueFoliaStartup(stable);
+                return;
+            }
+            // 首次：后台解压（近 2000 个文件，不能在 FX 线程上做，否则界面会“卡一下”）
+            foliaLog("extracting dist in background → " + stable);
+            new Thread(() -> {
+                try {
+                    deleteDirRecursive(stable);
+                    stable.mkdirs();
+                    copyResourceDirTo("/folia-dist", stable);
+                    foliaLog("extracted dist → " + stable);
+                    javafx.application.Platform.runLater(() -> continueFoliaStartup(stable));
+                } catch (Throwable ex) {
+                    foliaLog("FAIL extract: " + ex + "\n" + stackTraceToString(ex));
+                    javafx.application.Platform.runLater(
+                            () -> foliaError("Folia 资源解压失败：\n" + ex + "\n\n日志：" + foliaLogPath()));
                 }
-                if (distDir == null || !distDir.exists()) {
-                    System.err.println("[Folia] folia-dist 不存在！（已尝试 folia-extracted/.../dist 和 resources）");
-                    return;
-                }
-                System.out.println("[Folia] 用 dist 目录: " + distDir.getAbsolutePath());
+            }, "folia-extract").start();
+        } catch (Throwable ex) {
+            foliaLog("FAIL open: " + ex + "\n" + stackTraceToString(ex));
+            foliaError("启动 Folia 失败：\n" + ex + "\n\n日志：" + foliaLogPath());
+        }
+    }
+
+    /** dist 已就绪后真正启动 HTTP 服务 + 浏览器（必须在 FX 线程） */
+    private void continueFoliaStartup(File distDir) {
+        try {
+            if (distDir == null || !new File(distDir, "index.html").exists()) {
+                foliaLog("FAIL dist missing index.html: " + distDir);
+                foliaError("找不到 Folia 资源（index.html 缺失）：\n" + distDir);
+                return;
+            }
+            System.out.println("[Folia] 用 dist 目录: " + distDir.getAbsolutePath());
 
                 // 2) 起 HttpServer（serve SPA + /__audio + /api/state）
                 startFoliaHttpServer(distDir);
                 String foliaUrl = "http://localhost:" + foliaHttpPort + "/index.html?host=1";
+                foliaLog("server port=" + foliaHttpPort + " url=" + foliaUrl);
                 System.out.println("[Folia] 原生启动: " + foliaUrl);
 
                 // 3) 接管声音：暂停主播放器、关 3D 悬浮窗、记录墙钟起点。
@@ -5842,7 +5925,7 @@ public class PlayerApp extends Application {
                 // Folia 队列里才不会只显示 bvid 和 ui.unknownArtist
                 new Thread(() -> {
                     try {
-                        List<FavVideo> list = getCurrentPlaylist();
+                        List<FavVideo> list = getPlayingQueue();
                         if (list == null) return;
                         int fixed = 0;
                         for (FavVideo v : list) {
@@ -5863,6 +5946,7 @@ public class PlayerApp extends Application {
                 // 4) 用检测到的浏览器以独立窗口启动，Desktop.browse 兜底
                 //    首次开启先提示退出全屏的方式，并声明 Folia 原作者（只弹一次）
                 if (!foliaFullscreenTipShown) {
+                    foliaLog("showing first-run tip");
                     Alert tip = new Alert(Alert.AlertType.INFORMATION);
                     tip.setTitle("Folia 全屏提示");
                     tip.setHeaderText("Folia 即将以全屏独立窗口启动");
@@ -5876,10 +5960,12 @@ public class PlayerApp extends Application {
                     if (primaryStage != null) tip.initOwner(primaryStage);
                     tip.getButtonTypes().setAll(new ButtonType("知道了", ButtonBar.ButtonData.OK_DONE));
                     tip.showAndWait();
+                    foliaLog("tip dismissed");
                     foliaFullscreenTipShown = true;
                     saveSettings();
                 }
                 String browserExe = detectBrowserExecutable();
+                foliaLog("browser=" + browserExe);
                 if (browserExe != null) {
                     String exeLower = browserExe.toLowerCase();
                     boolean chromium = exeLower.contains("chrome") || exeLower.contains("msedge");
@@ -5888,51 +5974,80 @@ public class PlayerApp extends Application {
                         // 使用独立 user-data-dir，避免和用户日常浏览的标签页/会话混在一起。
                         String profileDir = System.getProperty("user.home") + "/.pcl-player/folia-app-profile";
                         new File(profileDir).mkdirs();
-                        java.awt.Dimension screen = java.awt.Toolkit.getDefaultToolkit().getScreenSize();
-                        int winW = (int) Math.max(1024, screen.width * 0.92);
-                        int winH = (int) Math.max(700, screen.height * 0.92);
-                        new ProcessBuilder(browserExe,
-                                "--app=" + foliaUrl,
-                                "--start-fullscreen",
-                                "--window-size=" + winW + "," + winH,
-                                "--user-data-dir=" + profileDir,
-                                "--no-first-run",
-                                "--no-default-browser-check",
-                                "--autoplay-policy=no-user-gesture-required").start();
-                        System.out.println("[Folia] 全屏独立窗口启动: " + browserExe);
+                        javafx.geometry.Rectangle2D vb = javafx.stage.Screen.getPrimary().getVisualBounds();
+                        int winW = (int) Math.max(1024, vb.getWidth() * 0.92);
+                        int winH = (int) Math.max(700, vb.getHeight() * 0.92);
+                        try {
+                            Process p = new ProcessBuilder(browserExe,
+                                    "--app=" + foliaUrl,
+                                    "--start-fullscreen",
+                                    "--window-size=" + winW + "," + winH,
+                                    "--user-data-dir=" + profileDir,
+                                    "--no-first-run",
+                                    "--no-default-browser-check",
+                                    "--autoplay-policy=no-user-gesture-required").start();
+                            foliaLog("started browser pid=" + p.pid() + " args=" + winW + "x" + winH);
+                            System.out.println("[Folia] 全屏独立窗口启动: " + browserExe);
+                        } catch (Exception launchEx) {
+                            foliaLog("browser launch failed: " + launchEx + "\n" + stackTraceToString(launchEx));
+                            java.awt.Desktop.getDesktop().browse(new java.net.URI(foliaUrl));
+                            foliaLog("fallback Desktop.browse after failure");
+                        }
                     } else {
-                        new ProcessBuilder(browserExe, foliaUrl).start();
+                        Process p = new ProcessBuilder(browserExe, foliaUrl).start();
+                        foliaLog("started browser(plain) pid=" + p.pid());
                         System.out.println("[Folia] 浏览器窗口启动: " + browserExe);
                     }
                 } else {
                     java.awt.Desktop d = java.awt.Desktop.getDesktop();
                     if (d.isSupported(java.awt.Desktop.Action.BROWSE)) {
                         d.browse(new java.net.URI(foliaUrl));
+                        foliaLog("Desktop.browse fallback");
                         System.out.println("[Folia] 无专用浏览器，Desktop.browse 兜底");
                     } else {
                         new ProcessBuilder("rundll32", "url.dll,FileProtocolHandler", foliaUrl).start();
+                        foliaLog("rundll32 fallback");
                     }
                 }
 
                 // 5) 启动浏览器存活监控（8 秒无请求 → 浏览器关了 → 自动恢复音量/进度）
                 startFoliaWatchdog();
-            } catch (Exception ex) {
+            } catch (Throwable ex) {
+                foliaLog("FAIL " + ex + "\n" + stackTraceToString(ex));
                 System.err.println("[Folia] 启动失败: " + ex.getMessage());
                 ex.printStackTrace();
                 stopFoliaWatchdog();
                 stopFoliaHttpServer();
+                foliaError("启动 Folia 失败：\n" + ex + "\n\n日志：" + foliaLogPath());
             }
-        });
+    }
+
+    private void foliaError(String msg) {
+        try {
+            Alert a = new Alert(Alert.AlertType.ERROR);
+            a.setTitle("Folia");
+            a.setHeaderText("Folia 无法启动");
+            a.setContentText(msg);
+            a.show();
+        } catch (Throwable ignored) {}
+    }
+
+    private static String foliaLogPath() {
+        return new File(System.getProperty("user.home"), ".pcl-player/folia.log").getAbsolutePath();
     }
 
     /** 把 classpath 下资源目录拷贝到系统临时目录，返回目标目录 */
     private File copyResourceDirToTemp(String resourcePath) throws Exception {
-        // 先处理 resource 在文件系统还是 JAR 里
         File tmpDir = File.createTempFile("folia-dist-", "");
         tmpDir.delete();
         tmpDir.mkdirs();
         tmpDir.deleteOnExit();
+        return copyResourceDirTo(resourcePath, tmpDir);
+    }
 
+    /** 把 classpath 下的资源目录复制到指定目录：文件系统直拷，jar 内则全量解出 */
+    private File copyResourceDirTo(String resourcePath, File tmpDir) throws Exception {
+        // 先处理 resource 在文件系统还是 JAR 里
         java.net.URL url = getClass().getResource(resourcePath);
         if (url == null) {
             System.err.println("[Folia] resource not found: " + resourcePath);
@@ -5943,32 +6058,83 @@ public class PlayerApp extends Application {
             // 开发态：直接文件系统拷贝
             File srcDir = new File(url.toURI());
             copyDirRecursive(srcDir, tmpDir);
-        } else {
-            // JAR 态：用 ClassLoader 枚举资源然后逐个写文件
-            java.util.Enumeration<java.net.URL> e = getClass().getClassLoader().getResources(resourcePath.substring(1));
-            while (e.hasMoreElements()) {
-                // 只处理第一个
-                break;
+            return tmpDir;
+        }
+
+        // JAR 态（含 jpackage 打包后的 app-image）：直接遍历 jar 条目，把整个 folia-dist 全量解出。
+        // 旧实现按硬编码文件名逐个拷贝，dist 里新增的 runtime-config.js 等文件会漏掉，
+        // 打包版打开 Folia 时页面空白 / 按钮像没反应。
+        String prefix = resourcePath.substring(1) + "/";   // "folia-dist/"
+        File jarFile = null;
+        try {
+            java.net.URL cs = getClass().getProtectionDomain().getCodeSource().getLocation();
+            if (cs != null) {
+                File f = new File(cs.toURI());
+                if (f.isFile() && f.getName().toLowerCase(Locale.ROOT).endsWith(".jar")) jarFile = f;
             }
-            // 用 NIO walk JAR 里的目录
-            try (java.io.InputStream is = getClass().getResourceAsStream(resourcePath + "/index.html")) {
-                if (is != null) {
-                    // 只考 index.html + assets + 其他子目录
-                    copyResourceFile(resourcePath + "/index.html", new File(tmpDir, "index.html"));
-                    // 尝试 assets
-                    copyResourceSubDir(resourcePath + "/assets", new File(tmpDir, "assets"));
-                    copyResourceSubDir(resourcePath + "/fonts", new File(tmpDir, "fonts"));
-                    copyResourceSubDir(resourcePath + "/images", new File(tmpDir, "images"));
-                    copyResourceSubDir(resourcePath + "/icons", new File(tmpDir, "icons"));
-                    copyResourceSubDir(resourcePath + "/locales", new File(tmpDir, "locales"));
-                    copyResourceFile(resourcePath + "/favicon.ico", new File(tmpDir, "favicon.ico"));
-                    copyResourceFile(resourcePath + "/manifest.webmanifest", new File(tmpDir, "manifest.webmanifest"));
-                    copyResourceFile(resourcePath + "/sw.js", new File(tmpDir, "sw.js"));
-                    copyResourceFile(resourcePath + "/workbox-dcde9eb3.js", new File(tmpDir, "workbox-dcde9eb3.js"));
+        } catch (Exception ignored) {}
+
+        if (jarFile != null) {
+            int copied = 0;
+            try (java.util.jar.JarFile jf = new java.util.jar.JarFile(jarFile)) {
+                java.util.Enumeration<java.util.jar.JarEntry> en = jf.entries();
+                while (en.hasMoreElements()) {
+                    java.util.jar.JarEntry je = en.nextElement();
+                    if (je.isDirectory() || !je.getName().startsWith(prefix)) continue;
+                    File dst = new File(tmpDir, je.getName().substring(prefix.length()));
+                    File parent = dst.getParentFile();
+                    if (parent != null) parent.mkdirs();
+                    try (java.io.InputStream is = jf.getInputStream(je)) {
+                        java.nio.file.Files.copy(is, dst.toPath(),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    copied++;
                 }
+            }
+            System.out.println("[Folia] 从 jar 解出 " + copied + " 个文件 → " + tmpDir);
+            return tmpDir;
+        }
+
+        // 最后兜底：按已知文件名逐个拷贝（资源不在 jar 也不在文件系统时）
+        try (java.io.InputStream is = getClass().getResourceAsStream(resourcePath + "/index.html")) {
+            if (is != null) {
+                copyResourceFile(resourcePath + "/index.html", new File(tmpDir, "index.html"));
+                copyResourceSubDir(resourcePath + "/assets", new File(tmpDir, "assets"));
+                copyResourceFile(resourcePath + "/runtime-config.js", new File(tmpDir, "runtime-config.js"));
+                copyResourceFile(resourcePath + "/favicon.ico", new File(tmpDir, "favicon.ico"));
+            } else {
+                System.err.println("[Folia] index.html 读取失败，无法解出 dist");
             }
         }
         return tmpDir;
+    }
+
+    /** Folia 启动诊断日志：打包版没有控制台，写文件便于排查（~/.pcl-player/folia.log） */
+    private static void foliaLog(String msg) {
+        try {
+            File dir = new File(System.getProperty("user.home"), ".pcl-player");
+            dir.mkdirs();
+            File f = new File(dir, "folia.log");
+            String line = new java.text.SimpleDateFormat("MM-dd HH:mm:ss").format(new Date())
+                    + "  " + msg + System.lineSeparator();
+            java.nio.file.Files.writeString(f.toPath(), line,
+                    StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND);
+        } catch (Exception ignored) {}
+    }
+
+    private static String stackTraceToString(Throwable t) {
+        java.io.StringWriter sw = new java.io.StringWriter();
+        t.printStackTrace(new java.io.PrintWriter(sw));
+        return sw.toString();
+    }
+
+    private static void deleteDirRecursive(File dir) {
+        if (dir == null || !dir.exists()) return;
+        File[] children = dir.listFiles();
+        if (children != null) for (File c : children) deleteDirRecursive(c);
+        dir.delete();
     }
 
     private void copyDirRecursive(File src, File dst) throws Exception {
@@ -6227,7 +6393,7 @@ public class PlayerApp extends Application {
     private String foliaPlaylistJson() {
         StringBuilder sb = new StringBuilder("[");
         try {
-            List<FavVideo> list = getCurrentPlaylist();
+            List<FavVideo> list = getPlayingQueue();
             if (list != null) {
                 boolean first = true;
                 for (FavVideo v : list) {
