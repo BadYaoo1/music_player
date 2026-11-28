@@ -751,7 +751,13 @@ public class LyricView extends Pane {
             Label lb = pool.get(p++);
             LyricLine ln = lines.get(i);
 
-            boolean isActive = (i == activeIndex);
+            // 换歌入场动画期间 activeIndex 被置 -1 且 suppressFollow 忽略进度。
+            // 必须用 currentPos（可见区中心行）而非 targetPos 作高亮行：
+            // 入场动画从最底部滚到 0，可见区此刻是末尾行，targetPos=0 根本不在可见区，
+            // 会导致整屏无 active 行、全是半透明灰叠在白底上"发白/变白一半"。
+            // 用 currentPos 则高亮始终跟随滚动中心，动画中不发白，结束时 currentPos==targetPos 无跳变。
+            int effectiveActive = (activeIndex >= 0) ? activeIndex : ((int) Math.round(currentPos));
+            boolean isActive = (i == effectiveActive);
             double dist = Math.abs(i - currentPos);
             lb.setOpacity(isActive ? 1.0 : Math.max(MIN_OPACITY, 1.0 - dist * OPACITY_FALLOFF));
             lb.setTextFill(isActive ? colorActive : COLOR_NORMAL);

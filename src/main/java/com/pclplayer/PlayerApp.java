@@ -3292,14 +3292,14 @@ public class PlayerApp extends Application {
         HBox.setHgrow(label, Priority.ALWAYS);
 
         Region leftBar = new Region();
-        leftBar.setPrefSize(4, 10);          // 4px 细、10px 短高，圆角取半宽(2)即胶囊形
-        leftBar.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-background-radius:2;");
+        leftBar.setPrefSize(5, 6);           // 宽 5px、高 6px，圆角取半宽(2.5)即胶囊形
+        leftBar.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-background-radius:2.5;");
         leftBar.setOpacity(index == 0 ? 1 : 0);
         // 收起态保留 0.35 的高度而非 0：scaleY 以中心为轴，从中心横向展开比从一条线撑开自然
         leftBar.setScaleY(index == 0 ? 1 : 0.35);
         leftBar.setMouseTransparent(true);
-        // 左边距压到 2，让竖条紧贴后面淡蓝背景的左边缘
-        HBox.setMargin(leftBar, new Insets(0, 10, 0, 2));
+        // 左边距压到 0，让加粗的竖条紧贴后面淡蓝背景的左边缘
+        HBox.setMargin(leftBar, new Insets(0, 10, 0, 0));
 
         HBox row = new HBox(leftBar, label);
         row.setAlignment(Pos.CENTER_LEFT);
@@ -5140,14 +5140,14 @@ public class PlayerApp extends Application {
         HBox.setHgrow(label, Priority.ALWAYS);
 
         Region leftBar = new Region();
-        leftBar.setPrefSize(4, 10);          // 4px 细、10px 短高，圆角取半宽(2)即胶囊形
-        leftBar.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-background-radius:2;");
+        leftBar.setPrefSize(5, 6);           // 宽 5px、高 6px，圆角取半宽(2.5)即胶囊形
+        leftBar.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-background-radius:2.5;");
         leftBar.setOpacity(index == 0 ? 1 : 0);
         // 收起态保留 0.35 的高度而非 0：scaleY 以中心为轴，从中心横向展开比从一条线撑开自然
         leftBar.setScaleY(index == 0 ? 1 : 0.35);
         leftBar.setMouseTransparent(true);
-        // 左边距压到 2，让竖条紧贴后面淡蓝背景的左边缘
-        HBox.setMargin(leftBar, new Insets(0, 10, 0, 2));
+        // 左边距压到 0，让加粗的竖条紧贴后面淡蓝背景的左边缘
+        HBox.setMargin(leftBar, new Insets(0, 10, 0, 0));
 
         HBox row = new HBox(leftBar, label);
         row.setAlignment(Pos.CENTER_LEFT);
