@@ -52,6 +52,12 @@
       <artifactId>jna-platform</artifactId>
       <version>5.14.0</version>
     </dependency>
+    <!-- ONNX Runtime：工具箱「人声分离」的推理引擎（模型文件需用户自备，放在 ~/.pcl-player/models/） -->
+    <dependency>
+      <groupId>com.microsoft.onnxruntime</groupId>
+      <artifactId>onnxruntime</artifactId>
+      <version>1.19.2</version>
+    </dependency>
   </dependencies>
 
   <build>

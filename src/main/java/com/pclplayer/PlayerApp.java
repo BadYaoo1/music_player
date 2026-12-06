@@ -73,6 +73,13 @@ import java.util.regex.Pattern;
 
 public class PlayerApp extends Application {
 
+    // 主题颜色表：必须声明在所有静态字段之前——后面的 D3_COLOR_PRESETS 等静态初始化会调用 theme()，
+    // 若 THEME 初始化晚于它们，theme() 访问到 null 会导致 ExceptionInInitializerError、主窗口起不来。
+    // ALL_THEMES 存全部主题（名→色表），THEME 指向当前生效的那张；切换主题时替换引用并重算颜色常量。
+    private static final Map<String, Map<String, String>> ALL_THEMES = loadAllThemes();
+    private static Map<String, String> THEME = ALL_THEMES.getOrDefault("默认浅蓝", new LinkedHashMap<>());
+    private static String currentThemeName = "默认浅蓝";
+
     private BorderPane root;
     private VBox listContainer;
     private String biliCookie = null;
@@ -132,6 +139,24 @@ public class PlayerApp extends Application {
     // 设置页分类切换批次号：连点侧栏时靠它作废尚未执行完的旧切换，避免塞回过期面板
     private int settingsSwitchToken = 0;
     private Timeline settingsSwitchOutTL;      // 设置页旧面板的滑出动画（连点时需停掉上一条）
+
+    // ===== 工具箱：下载音乐 =====
+    private File downloadDir = null;             // 下载目录（null 时默认用 用户目录/Music/PlainBMusicPlayer）
+    private volatile boolean downloading = false;
+    private volatile boolean downloadCancel = false;
+
+    // ===== 工具箱：人声分离 =====
+    private final VocalSeparationService separationService = new VocalSeparationService();
+    private volatile boolean separating = false;
+    /** 上次选择的分离输出目录（null = 默认 音乐/分离结果） */
+    private File separationOutDir = null;
+    /** 当前面板上的模型状态文字：面板重建时替换，下载线程通过它刷新 */
+    private Label sepModelStatusLabel = null;
+    private volatile SeparationModel sepPanelSelectedModel = null;
+    // 模型后台下载状态与面板解耦：关掉设置页下载继续，再进来能接着显示进度
+    private final Map<String, Double> modelDownloadProgress = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Set<String> modelDownloading = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final Map<String, String> modelDownloadError = new java.util.concurrent.ConcurrentHashMap<>();
 
     // ===== 歌单页（左导航三大块：创建的收藏夹 / 我追的合集 / 追番与追剧）=====
     private int currentFavTab = 0;
@@ -194,6 +219,14 @@ public class PlayerApp extends Application {
     private Label playlistTitleLabel = null;    // 播放页歌单标题
     private ChangeListener<Number> playlistScrollListener = null; // 懒加载监听（重复填充时需先移除旧的）
     private List<FavVideo> playlistData = null;     // 播放页列表当前数据源
+
+    // ===== 搜索页 =====
+    private HBox searchPageCache = null;            // 搜索页缓存：切走再回来保留关键词与结果
+    private TextField searchField = null;
+    private VBox searchResultsBox = null;
+    private Label searchStatusLabel = null;
+    private final List<FavVideo> searchResults = new ArrayList<>();
+    private volatile int searchToken = 0;           // 连点搜索时作废旧请求的回调
     private int playlistLoadedCount = 0;            // 已渲染的行数（懒加载进度，滚动到指定歌曲时需要它）
 
     private static final String COOKIE_FILE =
@@ -239,6 +272,23 @@ public class PlayerApp extends Application {
     // 歌词设置：齿轮按钮 + 延伸在主窗口右侧外部的独立面板
     private Stage primaryStage;
     private Button lyricGearBtn;
+
+    // ===== 播放页左侧：点赞 / 收藏（与 B 站同步） =====
+    private Button likeBtn;
+    private Button favBtn;
+    private volatile boolean likedCurrent = false;   // 当前曲目是否已点赞
+    private String actionsBvid = null;               // 按钮状态对应的 bvid（避免重复请求）
+    private Stage favFolderStage = null;             // 收藏夹选择窗口
+    private volatile List<Long> favedFolderIds = Collections.emptyList();  // 当前视频所在收藏夹
+    private volatile int likeCount = 0, favCount = 0;                      // 点赞数 / 收藏数
+    private volatile long currentAid = 0;                                  // 当前视频 aid（收藏接口用）
+    // B 站风格图标（Material 图标路径，24×24）
+    private static final String ICON_THUMB_UP =
+            "M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06"
+            + "L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22"
+            + "l3.02-7.05c.09-.23.14-.47.14-.73v-2z";
+    private static final String ICON_STAR =
+            "M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z";
     private Stage lyricSettingsStage;   // 独立窗口，贴主窗口右外侧
 
     // 免责声明：首次启动弹窗，用户点"我同意"后置 true，不再显示
@@ -259,7 +309,7 @@ public class PlayerApp extends Application {
     private Label lyricOffsetLabel;
     private java.awt.Robot screenRobot;  // 用于采样标题背后屏幕像素，决定黑白
     private long lastContrastSample = 0; // 节流：避免每帧都截图
-    private Color lyricTitleColor = Color.web("#1F2937");  // 标题当前颜色（用于平滑插值）
+    private Color lyricTitleColor = themeColor("titleDark");  // 标题当前颜色（用于平滑插值）
     private Timeline lyricTitleAnim;     // 标题黑白切换的过渡动画
     private VBox lyricSourceList;
     private ScrollPane lyricSourceScroll;   // 「可选来源」列表滚动区（按主窗口高度自适应列表高度用）
@@ -287,6 +337,11 @@ public class PlayerApp extends Application {
     private boolean d3BlurEnabled = true;         // 3D 歌词上下高斯模糊开关（关掉后远近行只保留缩放/透明度层次）
     private boolean d3AutoFlipRotate = true;      // 3D 歌词偏到右半边时是否自动反转旋转角（保持立体观感一致）
     private int d3ScreenIndex = 0;                // 3D 桌面歌词显示在哪块屏幕（0=主屏，多屏时可选 1/2/...）
+    /** 3D 歌词配色方案名（来自 resources/lyric3d_colors.json，默认"青蓝（默认）"） */
+    private String d3ColorScheme = "青蓝（默认）";
+    // 3D 配色表：方案名 → [暗背景高亮色, 亮背景高亮色, 光晕色]，顺序来自 JSON
+    private static final Map<String, String[]> D3_COLOR_PRESETS = loadD3ColorPresets();
+    private static final String D3_COLOR_DEFAULT = "青蓝（默认）";
     private double lastProgressMs = 0;           // 最近一次播放进度（毫秒），用于驱动 3D 歌词悬浮窗
 
     // ===== Folia 全屏歌词视觉 =====
@@ -390,18 +445,201 @@ public class PlayerApp extends Application {
     private Rectangle rootClip;             // 窗口圆角裁剪：随"圆角半径"实时更新
     private BorderPane titleBar;            // 顶栏：随顶栏不透明度/磨砂强度实时更新（磨砂颗粒，保持原样）
     private boolean cardBlurEnabled = true; // 播放页左/右卡片毛玻璃：局部 DWM 模糊窗口背后桌面（仅 Windows）
+    private String appTheme = "默认浅蓝";    // 当前主题名（持久化到 settings.properties）
     private VBox leftPlayer;                // 播放页左侧卡片节点（毛玻璃区域之一）
     private WinDef.HWND mainHwnd = null;    // 主窗口原生句柄（毛玻璃用，惰性获取）
 
-    private static final String C_BG = "#FAFAFA", C_PANEL = "#FFFFFF";
-    private static final String C_PRIMARY = "#1976D2", C_PRIMARY_LIGHT = "#1565C0";
-    private static final String C_TEXT = "#1F2937", C_SUB = "#6B7280";
-    private static final String C_BORDER = "#E5E7EB", C_CARD = "#FFFFFF", C_CARD_HOV = "#F0F7FF";
-    private static final String C_BTN_BG = "#E3F0FE";
-    private static final String C_RIGHT_BG = "#E8F1FA";
+    // ===== 主播放器主题颜色 helper（THEME 字段已在类开头声明，保证初始化顺序） =====
+    private static String theme(String key) { return THEME.getOrDefault(key, ""); }
+    /** 取主题色，缺省时回退到已有键：新增的键（如 navBarTop）只在需要的主题里写，
+     *  旧主题文件没有这些键也不会取到空串导致样式失效。 */
+    private static String themeOr(String key, String fallbackKey) {
+        String v = THEME.get(key);
+        return (v == null || v.isEmpty()) ? theme(fallbackKey) : v;
+    }
+    private static Color themeColor(String key) { return Color.web(theme(key)); }
+    private static Color themeColor(String key, double alpha) { return Color.web(theme(key), alpha); }
+    /** 把主题色转成 {r,g,b} 数组（供逐帧插值/动画用） */
+    private static int[] themeRgb(String key) {
+        Color c = themeColor(key);
+        return new int[]{(int) (c.getRed() * 255), (int) (c.getGreen() * 255), (int) (c.getBlue() * 255)};
+    }
 
-    private static final Color NAV_BG_TRANSPARENT = Color.web("#FFFFFF", 0.0);
-    private static final Color NAV_BG_ACTIVE = Color.web("#FFFFFF", 1.0);
+    /** 从 resources/player_theme.json 读取全部主题（项目无 JSON 库，按固定格式极简解析）。
+     *  结构为 themes 数组，每个对象含 name + 若干色值。返回 名→色表 的有序 Map。 */
+    private static Map<String, Map<String, String>> loadAllThemes() {
+        Map<String, Map<String, String>> all = new LinkedHashMap<>();
+        try (java.io.InputStream is = PlayerApp.class.getResourceAsStream("/player_theme.json")) {
+            if (is != null) {
+                String json = new String(is.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                // 逐个 { ... } 对象解析（每个主题一个对象，最外层 themes 数组对象会被正则跳过——它含嵌套）
+                java.util.regex.Matcher obj = java.util.regex.Pattern.compile("\\{([^{}]*)\\}").matcher(json);
+                while (obj.find()) {
+                    String body = obj.group(1);
+                    String name = jsonField(body, "name");
+                    if (name == null) continue;
+                    Map<String, String> m = new LinkedHashMap<>();
+                    java.util.regex.Matcher mm = java.util.regex.Pattern
+                            .compile("\"([A-Za-z][A-Za-z0-9]*)\"\\s*:\\s*\"(#[0-9A-Fa-f]{3,8})\"")
+                            .matcher(body);
+                    while (mm.find()) m.put(mm.group(1), mm.group(2));
+                    if (!m.isEmpty()) all.put(name, m);
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("[theme] 读取 player_theme.json 失败: " + e);
+        }
+        if (all.isEmpty()) all.put("默认浅蓝", defaultThemeColors());
+        return Collections.unmodifiableMap(all);
+    }
+
+    /** 内置默认主题色（文件缺失兜底，与 JSON 里"默认浅蓝"一致） */
+    private static Map<String, String> defaultThemeColors() {
+        Map<String, String> m = new LinkedHashMap<>();
+        m.put("bg", "#FAFAFA"); m.put("panel", "#FFFFFF");
+        m.put("primary", "#1976D2"); m.put("primaryLight", "#1565C0");
+        m.put("text", "#1F2937"); m.put("textSub", "#6B7280");
+        m.put("border", "#E5E7EB"); m.put("card", "#FFFFFF"); m.put("cardHover", "#F0F7FF");
+        m.put("btnBg", "#E3F0FE"); m.put("rightBg", "#E8F1FA"); m.put("white", "#FFFFFF");
+        m.put("black", "#000000"); m.put("gradientEnd", "#E3F2FD");
+        m.put("textActive", "#1976D2"); m.put("textInactive", "#E3F0FE");
+        m.put("selectedText", "#0B3D91"); m.put("selectedBg", "#E8F3FF");
+        m.put("coverBg", "#EAF3FE"); m.put("coverBorder", "#BBDEFB");
+        m.put("cardBorder", "#D6E6F7"); m.put("divider", "#E3F0FE");
+        m.put("avatarOnline", "#66BB6A"); m.put("avatarOffline", "#42A5F5");
+        m.put("loginSuccess", "#2E7D32"); m.put("dangerClose", "#E53935");
+        m.put("titleDark", "#1F2937"); m.put("blue", "#1976D2"); m.put("green", "#2E7D32");
+        m.put("orange", "#EF6C00"); m.put("purple", "#6A1B9A"); m.put("red", "#C62828");
+        m.put("d3Dark", "#00DCFF"); m.put("d3Bright", "#007DAF"); m.put("d3Glow", "#00C8FF");
+        m.put("scrollThumbLight", "#BBDEFB"); m.put("scrollThumbDeep", "#42A5F5");
+        m.put("sliderTrackActive", "#90CAF9"); m.put("checkboxRing", "#D1D5DB");
+        m.put("favCellText", "#374151"); m.put("tooltipText", "#DDDDDD");
+        m.put("trayBorder", "#C9CED6"); m.put("trayText", "#444444");
+        m.put("trayHoverBg", "#E9EBEF"); m.put("trayHoverText", "#222222");
+        return m;
+    }
+
+    // 这些颜色常量随主题切换重算（不再是 final），切换主题时由 applyThemeColors() 更新
+    private static String C_BG = theme("bg"), C_PANEL = theme("panel");
+    private static String C_PRIMARY = theme("primary"), C_PRIMARY_LIGHT = theme("primaryLight");
+    private static String C_TEXT = theme("text"), C_SUB = theme("textSub");
+    private static String C_BORDER = theme("border"), C_CARD = theme("card"), C_CARD_HOV = theme("cardHover");
+    private static String C_BTN_BG = theme("btnBg");
+    private static String C_RIGHT_BG = theme("rightBg");
+
+    private static Color NAV_BG_TRANSPARENT = Color.web(themeOr("navActiveBg", "white"), 0.0);
+    private static Color NAV_BG_ACTIVE = Color.web(themeOr("navActiveBg", "white"), 1.0);
+
+    /**
+     * 切换应用主题（在外观设置里点主题卡片的选择按钮时调用）。
+     * 切换后：替换 THEME 指向、重算颜色常量、重建主界面控件树（CSS setStyle 颜色在控件创建时写入，必须重建才生效），
+     * 并持久化。重建在主内容缓存层进行，尽量保留当前所在页面。
+     */
+    private void applyTheme(String name) {
+        Map<String, String> colors = ALL_THEMES.get(name);
+        if (colors == null) return;
+        currentThemeName = name;
+        appTheme = name;
+        THEME = colors;
+        applyThemeColors();
+        // 重建播放页缓存（其中用 setStyle 着色的控件必须重建才换色）。
+        // 只有当当前正停在播放页时才替换显示中的页面；在设置页点主题按钮时绝不动当前页，
+        // 否则会把设置面板换成播放页、导致画面错乱。设置面板由调用方 refreshAppearancePanel() 单独刷新。
+        mainContentCache = createMainContent();
+        if (isOnPlayerPage() && centerStack != null && currentCenterPage != null) {
+            ScrollPane fresh = wrapInScroll(mainContentCache);
+            int idx = centerStack.getChildren().indexOf(currentCenterPage);
+            if (idx >= 0) {
+                centerStack.getChildren().set(idx, fresh);
+                currentCenterPage = fresh;
+            }
+        }
+        // 同步顶栏/背景等由主题派生的动态样式
+        // centerWhiteBg 是创建时一次性 setStyle 的，切主题必须重新写背景色，
+        // 否则深色主题下主内容变浅色字、底层却仍是白底 → 背景"坏掉"
+        if (centerWhiteBg != null) centerWhiteBg.setStyle("-fx-background-color:" + C_PANEL + ";");
+        applyTitleBarFrost();
+        applyBgBlueFrost();
+        refreshRootGlass();
+        // 顶栏导航选项：文字/选中底色在创建时取色，切主题后需要主动重刷
+        for (NavButton nb : navButtons) nb.refreshTheme();
+        if (lyricView != null) lyricView.setHighlightColor(lyricHighlight);
+        // 静态 CSS 里写死的进度条/滚动条配色，用动态样式表按当前主题覆盖
+        applyDynamicThemeCss();
+        // 右侧歌单与搜索结果的选中行/左侧高亮条是内联 setStyle 着色的，颜色常量已换，需按新主题重刷一次
+        refreshRightPlaylistSelection();
+        refreshSearchSelection();
+        // 搜索页缓存里的卡片颜色是创建时写死的，丢弃缓存让下次进入时按新主题重建
+        searchPageCache = null;
+        saveSettings();
+        System.out.println("[theme] 切换主题 → " + name);
+    }
+
+    /** 注入一段随主题变化的样式表（覆盖 pcl_style.css / scrollbar.css 中写死的配色） */
+    private void applyDynamicThemeCss() {
+        if (root == null || root.getScene() == null) return;
+        String primary = theme("primary");
+        String primaryLight = theme("primaryLight");
+        String deep = theme("blue");
+        String thumb = theme("scrollThumbLight");
+        String track = rgba(primary, 0.18);
+        // 选择器必须与静态 CSS 同特异性（带 :vertical/:horizontal）才会覆盖，同特异性下后加载的样式表生效。
+        // 滑块 hover 保持与常态同色：以前 hover 变深蓝会被误看成"变细变蓝"的 bug。
+        String css = ""
+                + ".progress-slider > .track{-fx-background-color:" + track + ";}\n"
+                + ".progress-slider > .thumb{-fx-background-color:" + primary + ";"
+                + "-fx-effect:dropshadow(gaussian," + rgba(primary, 0.35) + ",5,0,0,0);}\n"
+                + ".progress-slider:hover > .thumb{-fx-background-color:" + deep + ";}\n"
+                + ".volumeSlider .thumb{-fx-background-color:" + primaryLight + ";}\n"
+                + ".scroll-pane .scroll-bar:vertical .thumb,.scroll-pane .scroll-bar:horizontal .thumb{"
+                + "-fx-background-color:" + thumb + ";-fx-background-insets:0;-fx-background-radius:7px;}\n"
+                + ".scroll-pane .scroll-bar:vertical .thumb:hover,"
+                + ".scroll-pane .scroll-bar:horizontal .thumb:hover{"
+                + "-fx-background-color:" + thumb + ";-fx-background-insets:0;-fx-background-radius:7px;}\n"
+                // 歌词设置面板用的是静态 CSS 里写死的白卡片/深色字，暗色主题下要按主题重刷
+                + ".lyric-card{-fx-background-color:" + theme("panel") + ";-fx-border-color:" + theme("border") + ";}\n"
+                + ".lyric-card:hover{-fx-border-color:" + rgba(primary, 0.45) + ";}\n"
+                + ".lyric-card-title,.lyric-row-name{-fx-text-fill:" + theme("text") + ";}\n"
+                + ".lyric-sub,.lyric-row-cnt,.lyric-line-preview,.lyric-loading{-fx-text-fill:" + theme("textSub") + ";}\n"
+                + ".lyric-pill{-fx-background-color:" + theme("btnBg") + ";-fx-text-fill:" + primary + ";}\n"
+                + ".lyric-pill:hover{-fx-background-color:" + theme("cardHover") + ";}\n"
+                + ".lyric-arrow{-fx-text-fill:" + primary + ";}\n";
+        // 用临时文件而不是 data: URI：JavaFX 的样式表加载走 URL 流，data 协议不保证可用。
+        // 每次切换写新文件名（JavaFX 按 URL 缓存已解析的样式表，同名文件不会重新解析）。
+        try {
+            Path dir = Paths.get(System.getProperty("java.io.tmpdir"), "pcl-player");
+            Files.createDirectories(dir);
+            Path file = dir.resolve("theme-" + (++themeCssSeq) + ".css");
+            Files.write(file, css.getBytes(StandardCharsets.UTF_8));
+            String url = file.toUri().toString();
+            Scene sc = root.getScene();
+            if (themeCssUrl != null) sc.getStylesheets().remove(themeCssUrl);
+            sc.getStylesheets().removeIf(s -> s.startsWith("data:text/css"));
+            sc.getStylesheets().add(url);
+            themeCssUrl = url;
+        } catch (Exception ex) {
+            System.err.println("[theme] 动态样式表写入失败：" + ex.getMessage());
+        }
+    }
+
+    private String themeCssUrl = null;
+    private int themeCssSeq = 0;
+
+
+    /** 切换主题后重算所有颜色常量（C_* / NAV_*），让静态常量的引用也跟着换色 */
+    private static void applyThemeColors() {
+        C_BG = theme("bg"); C_PANEL = theme("panel");
+        C_PRIMARY = theme("primary"); C_PRIMARY_LIGHT = theme("primaryLight");
+        C_TEXT = theme("text"); C_SUB = theme("textSub");
+        C_BORDER = theme("border"); C_CARD = theme("card"); C_CARD_HOV = theme("cardHover");
+        C_BTN_BG = theme("btnBg"); C_RIGHT_BG = theme("rightBg");
+        NAV_BG_TRANSPARENT = Color.web(themeOr("navActiveBg", "white"), 0.0);
+        NAV_BG_ACTIVE = Color.web(themeOr("navActiveBg", "white"), 1.0);
+        NAV_BG_HOVER = Color.web(themeOr("navActiveBg", "white"), 0.15);
+        NAV_TEXT_ACTIVE = Color.web(themeOr("navActiveText", "textActive"));
+        NAV_TEXT_INACTIVE = Color.web(themeOr("navInactiveText", "textInactive"));
+        LYRIC_COLORS = createLyricColors();   // 歌词高亮色也跟主题走
+    }
 
     // 淡蓝层横向滑动的弹性插值器（ease-out-back）：先快、轻微过冲再回弹归位，更灵动
     private static final Interpolator BLUE_SPRING = new Interpolator() {
@@ -426,27 +664,76 @@ public class PlayerApp extends Application {
     private static final Map<String, List<String>> LYRIC_SOURCE_ORDERS = createLyricSourceOrders();
     private static final String[] LYRIC_SOURCE_LABELS =
             LYRIC_SOURCE_ORDERS.keySet().toArray(new String[0]);
-    private static final Map<String, Color> LYRIC_COLORS = createLyricColors();
+    private static Map<String, Color> LYRIC_COLORS = createLyricColors();
 
     private static Map<String, List<String>> createLyricSourceOrders() {
         Map<String, List<String>> m = new LinkedHashMap<>();
-        m.put("QQ音乐 → 网易云 → 酷狗", List.of("qq", "netease", "kugou"));
-        m.put("网易云 → QQ音乐 → 酷狗", List.of("netease", "qq", "kugou"));
-        m.put("酷狗 → QQ音乐 → 网易云", List.of("kugou", "qq", "netease"));
+        // 字幕固定作为最后的兜底来源（三个平台都没搜到才用），但来源顺序文案要如实写出来。
+        // 标签也承担"旧配置失效"的作用：老版本存的是不带字幕后缀的标签，读不到就回落到默认顺序。
+        m.put("网易云 → 酷狗 → QQ → B站字幕", List.of("netease", "kugou", "qq"));
+        m.put("QQ音乐 → 网易云 → 酷狗 → B站字幕", List.of("qq", "netease", "kugou"));
+        m.put("酷狗 → QQ → 网易云 → B站字幕", List.of("kugou", "qq", "netease"));
         return Collections.unmodifiableMap(m);
     }
 
     private static Map<String, Color> createLyricColors() {
         Map<String, Color> m = new LinkedHashMap<>();
-        m.put("蓝色", Color.web("#1976D2"));
-        m.put("绿色", Color.web("#2E7D32"));
-        m.put("橙色", Color.web("#EF6C00"));
-        m.put("紫色", Color.web("#6A1B9A"));
-        m.put("红色", Color.web("#C62828"));
+        m.put("蓝色", themeColor("blue"));
+        m.put("绿色", themeColor("green"));
+        m.put("橙色", themeColor("orange"));
+        m.put("紫色", themeColor("purple"));
+        m.put("红色", themeColor("red"));
         return Collections.unmodifiableMap(m);
     }
-    private static final Color NAV_BG_HOVER = Color.web("#FFFFFF", 0.15);
-    private static final Color NAV_TEXT_ACTIVE = Color.web("#1976D2");
+
+    /** 从 resources/lyric3d_colors.json 读取 3D 歌词配色方案（项目无 JSON 库，这里按固定格式极简解析）。
+     *  返回 LinkedHashMap 保持文件里的顺序；解析失败回退到内置默认青蓝，保证程序始终可用。 */
+    private static Map<String, String[]> loadD3ColorPresets() {
+        Map<String, String[]> m = new LinkedHashMap<>();
+        try (java.io.InputStream is = PlayerApp.class.getResourceAsStream("/lyric3d_colors.json")) {
+            if (is != null) {
+                String json = new String(is.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                // 逐个 { ... } 对象解析（跳过最外层 presets 数组对象）
+                java.util.regex.Matcher obj = java.util.regex.Pattern
+                        .compile("\\{([^{}]*)\\}").matcher(json);
+                while (obj.find()) {
+                    String body = obj.group(1);
+                    String name = jsonField(body, "name");
+                    String dark = jsonField(body, "highlightDark");
+                    String bright = jsonField(body, "highlightBright");
+                    String glow = jsonField(body, "glow");
+                    if (name != null && dark != null && bright != null && glow != null) {
+                        m.put(name, new String[]{dark, bright, glow});
+                    }
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("[3D] 读取配色 JSON 失败: " + e);
+        }
+        String[] def3d = {theme("d3Dark"), theme("d3Bright"), theme("d3Glow")};
+        if (m.isEmpty()) {
+            m.put("青蓝（默认）", def3d);
+        } else if (!m.containsKey("青蓝（默认）")) {
+            // 保证默认项一定存在，否则老配置读不到值
+            LinkedHashMap<String, String[]> ordered = new LinkedHashMap<>();
+            ordered.put("青蓝（默认）", def3d);
+            ordered.putAll(m);
+            m = ordered;
+        }
+        return Collections.unmodifiableMap(m);
+    }
+
+    /** 从单个 JSON 对象片段里取字符串字段值（极简，匹配 "key" : "value"） */
+    private static String jsonField(String body, String key) {
+        java.util.regex.Matcher mm = java.util.regex.Pattern
+                .compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*\"([^\"]*)\"")
+                .matcher(body);
+        return mm.find() ? mm.group(1) : null;
+    }
+
+    private static Color NAV_BG_HOVER = Color.web(themeOr("navActiveBg", "white"), 0.15);
+    private static Color NAV_TEXT_ACTIVE = Color.web(themeOr("navActiveText", "textActive"));
+    private static Color NAV_TEXT_INACTIVE = Color.web(themeOr("navInactiveText", "textInactive"));
     private static final int WIN_BTN_SIZE = 32;
 
     // ===== 顶栏磨砂玻璃（颗粒纹理，保持原样）=====
@@ -768,6 +1055,8 @@ public class PlayerApp extends Application {
         } catch (Exception e) {
             System.err.println("[warn] pcl_style.css 未找到");
         }
+        // 启动时也要注入动态主题样式表：否则上次选的是暗色主题，静态 CSS 里的浅色卡片会一直生效
+        applyDynamicThemeCss();
 
         stage.initStyle(StageStyle.TRANSPARENT);
         stage.setScene(scene);
@@ -1003,7 +1292,7 @@ public class PlayerApp extends Application {
         avatarPlaceholder = new Label(loggedIn ? "V" : "U");
         avatarPlaceholder.setPrefSize(32, 32);
         avatarPlaceholder.setAlignment(Pos.CENTER);
-        avatarPlaceholder.setStyle("-fx-background-color:" + (loggedIn ? "#66BB6A" : "#42A5F5") + ";-fx-background-radius:50%;-fx-text-fill:white;-fx-font-size:16px;-fx-font-weight:bold;");
+        avatarPlaceholder.setStyle("-fx-background-color:" + (loggedIn ? theme("avatarOnline") : theme("avatarOffline")) + ";-fx-background-radius:50%;-fx-text-fill:white;-fx-font-size:16px;-fx-font-weight:bold;");
 
         avatarImg = new ImageView();
         avatarImg.setFitWidth(32);
@@ -1061,7 +1350,8 @@ public class PlayerApp extends Application {
                     break;
                 case 2:
                     pageTitle.setText("搜索");
-                    switchPage(createPlaceholder("搜索功能开发中..."));
+                    if (searchPageCache == null) searchPageCache = createSearchPage();
+                    switchPage(searchPageCache);
                     break;
                 case 3:
                     pageTitle.setText("设置");
@@ -1258,18 +1548,19 @@ public class PlayerApp extends Application {
     private void refreshRootGlass() {
         if (root == null) return;
         double a = Math.max(0.5, Math.min(1.0, whiteBgOpacity / 100.0));
+        // 卡片底色跟面板色走：暗色主题下若是写死白色，卡片会是白底配浅色字，整页看不清
         root.setStyle("-fx-background-color:transparent;-fx-background-radius:" + windowCornerRadius
-                + ";-card-bg:rgba(255,255,255," + a + ");");
+                + ";-card-bg:" + rgba(theme("panel"), a) + ";");
     }
 
     /** 应用浅蓝背景：渐变底（左侧透明、右侧淡蓝）+ 高斯模糊；模糊强度由独立的「浅蓝背景模糊」滑块控制 */
     private void applyBgBlueFrost() {
         if (bgBlue == null) return;
         LinearGradient g = new LinearGradient(0, 0, 1, 0, true, CycleMethod.NO_CYCLE,
-                new Stop(0.0, Color.web("#E8F1FA", 0.0)),
-                new Stop(0.34, Color.web("#E8F1FA", 0.0)),
-                new Stop(0.40, Color.web("#E8F1FA", 1.0)),
-                new Stop(1.0, Color.web("#E3F2FD", 1.0)));
+                new Stop(0.0, Color.web(theme("rightBg"), 0.0)),
+                new Stop(0.34, Color.web(theme("rightBg"), 0.0)),
+                new Stop(0.40, Color.web(theme("rightBg"), 1.0)),
+                new Stop(1.0, Color.web(theme("gradientEnd"), 1.0)));
         BackgroundFill fill = new BackgroundFill(g, CornerRadii.EMPTY, Insets.EMPTY);
         // 高斯模糊让淡蓝与左缘过渡更柔（磨砂感由模糊提供）；强度由「浅蓝背景模糊」滑块独立控制
         bgBlue.setBackground(new Background(fill));
@@ -1627,8 +1918,8 @@ public class PlayerApp extends Application {
         leftCoverClip.setArcHeight(coverCornerRadius * 2);
         leftCover.setClip(leftCoverClip);
         leftCoverFrame.setStyle(
-                "-fx-background-color:#EAF3FE;" +
-                        "-fx-border-color:#BBDEFB;" +
+                "-fx-background-color:" + theme("coverBg") + ";" +
+                        "-fx-border-color:" + theme("coverBorder") + ";" +
                         "-fx-border-width:1.5;" +
                         "-fx-border-radius:" + coverCornerRadius + "px;" +
                         "-fx-background-radius:" + COVER_RADIUS + "px;");
@@ -1733,7 +2024,27 @@ public class PlayerApp extends Application {
         Region titleGap = new Region();
         titleGap.setPrefHeight(4);
 
+        // ★ 左上角点赞 / 右上角收藏（与 B 站账号同步）
+        likeBtn = createActionButton(ICON_THUMB_UP, "0");
+        favBtn = createActionButton(ICON_STAR, "0");
+        likeBtn.setOnAction(e -> toggleLikeCurrent());
+        favBtn.setOnAction(e -> onFavButtonClicked());
+
         left.getChildren().addAll(info, titleGap, leftCoverFrame, controls, bottomArea);
+
+        // 按钮脱离文档流覆盖在左上/右上，与标题同一行；最后添加，保证渲染在最上层
+        StackPane overlay = new StackPane(likeBtn, favBtn);
+        overlay.setPickOnBounds(false);
+        StackPane.setAlignment(likeBtn, Pos.TOP_LEFT);
+        StackPane.setAlignment(favBtn, Pos.TOP_RIGHT);
+        StackPane.setMargin(likeBtn, new Insets(16, 0, 0, 10));
+        StackPane.setMargin(favBtn, new Insets(16, 10, 0, 0));
+
+        StackPane leftStack = new StackPane(left);
+        leftStack.getChildren().add(overlay);
+        VBox wrapper = new VBox(leftStack);
+        VBox.setVgrow(leftStack, Priority.ALWAYS);
+        leftPlayer = wrapper;
 
         if (leftCoverImg.get() != null) {
             leftCover.setOpacity(0);
@@ -1743,7 +2054,539 @@ public class PlayerApp extends Application {
             );
             fade.play();
         }
-        return left;
+        return wrapper;
+    }
+
+    // ==================== 点赞 / 收藏（与 B 站同步） ====================
+
+    /** B 站风格：图标在上、数量在下，默认灰色，激活后变色 */
+    private Button createActionButton(String iconPath, String text) {
+        javafx.scene.shape.SVGPath icon = new javafx.scene.shape.SVGPath();
+        icon.setContent(iconPath);
+        icon.setFill(Color.web("#9499A0"));
+        icon.setScaleX(0.78);
+        icon.setScaleY(0.78);
+
+        Label num = new Label(text);
+        num.setStyle("-fx-text-fill:#9499A0;-fx-font-size:10px;");
+
+        VBox graphic = new VBox(-3, icon, num);
+        graphic.setAlignment(Pos.CENTER);
+
+        Button b = new Button();
+        b.setGraphic(graphic);
+        b.getProperties().put("count", num);
+        b.setStyle(actionBtnStyle(false));
+        b.setCursor(Cursor.HAND);
+        b.setFocusTraversable(false);
+        b.setPadding(new Insets(2, 4, 2, 4));
+        attachTapFeedback(b);
+        return b;
+    }
+
+    /** 取出按钮 graphic 里的图标节点 */
+    private static javafx.scene.shape.SVGPath graphicIcon(Button b) {
+        if (b != null && b.getGraphic() instanceof VBox g && !g.getChildren().isEmpty()
+                && g.getChildren().get(0) instanceof javafx.scene.shape.SVGPath sp) {
+            return sp;
+        }
+        return null;
+    }
+
+    private String actionBtnStyle(boolean active) {
+        return "-fx-background-color:transparent;"
+                + "-fx-text-fill:" + (active ? "#61666D" : "#9499A0") + ";"
+                + "-fx-font-size:12px;"
+                + "-fx-padding:4 6;"
+                + "-fx-background-radius:8;"
+                + "-fx-cursor:hand;";
+    }
+
+    private void applyLikeVisual(boolean liked) {
+        if (likeBtn == null) return;
+        likeBtn.setStyle(actionBtnStyle(liked));
+        javafx.scene.shape.SVGPath sp = graphicIcon(likeBtn);
+        String color = liked ? "#00AEEC" : "#9499A0";
+        if (sp != null) sp.setFill(Color.web(color));
+        if (likeBtn.getProperties().get("count") instanceof Label num) {
+            num.setText(compactCount(likeCount));
+            num.setStyle("-fx-text-fill:" + color + ";-fx-font-size:10px;");
+        }
+    }
+
+    private void applyFavVisual(boolean faved) {
+        if (favBtn == null) return;
+        favBtn.setStyle(actionBtnStyle(faved));
+        javafx.scene.shape.SVGPath sp = graphicIcon(favBtn);
+        String color = faved ? "#FFB027" : "#9499A0";
+        if (sp != null) sp.setFill(Color.web(color));
+        if (favBtn.getProperties().get("count") instanceof Label num) {
+            num.setText(compactCount(favCount));
+            num.setStyle("-fx-text-fill:" + color + ";-fx-font-size:10px;");
+        }
+    }
+
+    /** 数字压缩：10000 → 1.0万 */
+    private static String compactCount(int n) {
+        if (n >= 10000) return String.format("%.1f万", n / 10000.0);
+        return String.valueOf(n);
+    }
+
+    /** 切歌后刷新点赞/收藏状态与计数（由 applyLeftTitle 触发，同一首歌不重复请求） */
+    private void refreshVideoActions(String bvid) {
+        if (bvid == null || bvid.isEmpty() || bvid.equals(actionsBvid)) return;
+        actionsBvid = bvid;
+        likedCurrent = false;
+        favedFolderIds = Collections.emptyList();
+        currentAid = 0;
+        likeCount = 0;
+        favCount = 0;
+        applyLikeVisual(false);
+        applyFavVisual(false);
+        if (biliCookie == null || biliCookie.isBlank()) return;
+        new Thread(() -> {
+            long aid = 0;
+            int likes = 0, favs = 0;
+            try {
+                String json = biliGet("https://api.bilibili.com/x/web-interface/view?bvid=" + bvid);
+                Matcher am = Pattern.compile("\"aid\"\\s*:\\s*(\\d+)").matcher(json);
+                if (am.find()) aid = Long.parseLong(am.group(1));
+                int si = json.indexOf("\"stat\":{");
+                if (si >= 0) {
+                    String stat = json.substring(si, Math.min(json.length(), si + 600));
+                    Matcher lm = Pattern.compile("\"like\"\\s*:\\s*(\\d+)").matcher(stat);
+                    Matcher fm = Pattern.compile("\"favorite\"\\s*:\\s*(\\d+)").matcher(stat);
+                    if (lm.find()) likes = Integer.parseInt(lm.group(1));
+                    if (fm.find()) favs = Integer.parseInt(fm.group(1));
+                }
+            } catch (Exception ignored) {}
+            boolean liked = queryLiked(bvid);
+            List<Long> faved = new ArrayList<>();
+            long mid = fetchUserMid(biliCookie);
+            if (aid > 0 && mid > 0) {
+                for (FavFolderWithState f : fetchFavFoldersWithState(mid, aid)) {
+                    if (f.faved) faved.add(f.id);
+                }
+            }
+            final long aidF = aid;
+            final int likesF = likes, favsF = favs;
+            final boolean likedF = liked;
+            final List<Long> favedF = faved;
+            javafx.application.Platform.runLater(() -> {
+                if (!bvid.equals(actionsBvid)) return;
+                currentAid = aidF;
+                likeCount = likesF;
+                favCount = favsF;
+                likedCurrent = likedF;
+                favedFolderIds = new ArrayList<>(favedF);
+                applyLikeVisual(likedF);
+                applyFavVisual(!favedF.isEmpty());
+            });
+        }, "bili-actions-state").start();
+    }
+
+    private boolean queryLiked(String bvid) {
+        try {
+            String json = biliGet("https://api.bilibili.com/x/web-interface/archive/has/like?bvid=" + bvid);
+            return extractJsonInt(json, "data") == 1;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void toggleLikeCurrent() {
+        final String bvid = currentBvid;
+        if (bvid == null || bvid.isEmpty()) return;
+        if (biliCookie == null || biliCookie.isBlank()) {
+            showSimpleAlert("请先在「设置 → 账号管理」登录 B 站");
+            return;
+        }
+        String csrf = cookieValue(biliCookie, "bili_jct");
+        if (csrf == null || csrf.isEmpty()) {
+            showSimpleAlert("登录信息缺少 csrf，请退出后重新登录");
+            return;
+        }
+        final String csrfToken = csrf;
+        if (likeBtn != null) likeBtn.setDisable(true);
+        new Thread(() -> {
+            try {
+                // 以服务端实际状态为准再取反，避免本地状态过期导致“取消不掉”
+                boolean actualLiked = queryLiked(bvid);
+                final boolean wantLike = !actualLiked;
+                Map<String, String> form = new LinkedHashMap<>();
+                form.put("bvid", bvid);
+                form.put("like", wantLike ? "1" : "0");
+                form.put("csrf", csrfToken);
+                String resp = biliPostForm("https://api.bilibili.com/x/web-interface/archive/like", form);
+                int code = extractJsonInt(resp, "code");
+                String msg = extractJsonStr(resp, "message");
+                System.out.println("[like] " + bvid + (wantLike ? " 点赞" : " 取消")
+                        + " → code=" + code + " msg=" + msg);
+                if (code == 0) {
+                    // 稍等片刻后重查服务端，界面一律以 B 站真实状态为准
+                    Thread.sleep(600);
+                    final boolean nowLiked = queryLiked(bvid);
+                    javafx.application.Platform.runLater(() -> {
+                        if (likeBtn != null) likeBtn.setDisable(false);
+                        likedCurrent = nowLiked;
+                        int delta = nowLiked == actualLiked ? 0 : (nowLiked ? 1 : -1);
+                        likeCount = Math.max(0, likeCount + delta);
+                        applyLikeVisual(nowLiked);
+                        if (nowLiked != wantLike) {
+                            showSimpleAlert("操作未生效（B 站返回状态与请求不一致），请确认登录状态");
+                        }
+                    });
+                } else {
+                    javafx.application.Platform.runLater(() -> {
+                        if (likeBtn != null) likeBtn.setDisable(false);
+                        showSimpleAlert("点赞操作失败（code=" + code
+                                + (msg != null && !msg.isEmpty() ? "：" + msg : "") + "）");
+                    });
+                }
+            } catch (Exception ex) {
+                javafx.application.Platform.runLater(() -> {
+                    if (likeBtn != null) likeBtn.setDisable(false);
+                    showSimpleAlert("网络错误：" + ex.getMessage());
+                });
+            }
+        }, "bili-like").start();
+    }
+
+    /** 收藏按钮：已收藏 → 直接取消；未收藏 → 弹窗多选收藏夹 */
+    private void onFavButtonClicked() {
+        if (currentBvid == null || currentBvid.isEmpty()) return;
+        if (biliCookie == null || biliCookie.isBlank()) {
+            showSimpleAlert("请先在「设置 → 账号管理」登录 B 站");
+            return;
+        }
+        if (currentAid <= 0) {
+            showSimpleAlert("视频信息还没准备好，请稍后再试");
+            return;
+        }
+        if (!favedFolderIds.isEmpty()) {
+            removeFromAllFavFolders();
+        } else {
+            openFavFolderPicker();
+        }
+    }
+
+    /** 打开多选收藏夹窗口（默认按当前收藏状态勾选） */
+    private void openFavFolderPicker() {
+        if (favFolderStage != null && favFolderStage.isShowing()) {
+            favFolderStage.toFront();
+            return;
+        }
+        if (favBtn != null) favBtn.setDisable(true);
+        final long aid = currentAid;
+        new Thread(() -> {
+            long mid = fetchUserMid(biliCookie);
+            List<FavFolderWithState> folders = mid <= 0
+                    ? new ArrayList<>()
+                    : fetchFavFoldersWithState(mid, aid);
+            javafx.application.Platform.runLater(() -> {
+                if (favBtn != null) favBtn.setDisable(false);
+                showFavFolderPicker(folders, aid);
+            });
+        }, "bili-fav-pick").start();
+    }
+
+    private void showFavFolderPicker(List<FavFolderWithState> folders, long aid) {
+        // 透明窗口：圆角外真正透出桌面，阴影不被裁切
+        Stage st = new Stage(StageStyle.TRANSPARENT);
+        favFolderStage = st;
+        if (primaryStage != null) st.initOwner(primaryStage);
+
+        // 标题栏
+        Label title = new Label("收藏到");
+        title.setStyle("-fx-text-fill:" + C_TEXT + ";-fx-font-size:15px;-fx-font-weight:bold;");
+        Region hSpacer = new Region();
+        HBox.setHgrow(hSpacer, Priority.ALWAYS);
+        Button closeBtn = new Button("×");
+        closeBtn.setStyle("-fx-background-color:transparent;-fx-text-fill:" + C_SUB
+                + ";-fx-font-size:17px;-fx-padding:0 2;-fx-cursor:hand;");
+        closeBtn.setOnAction(e -> st.close());
+        HBox header = new HBox(8, title, hSpacer, closeBtn);
+        header.setAlignment(Pos.CENTER_LEFT);
+        header.setPadding(new Insets(14, 12, 6, 16));
+
+        // 收藏夹列表：设置页同款自定义复选框（圆环 + 蓝色圆点），可多选
+        VBox rows = new VBox(2);
+        List<Long> folderIds = new ArrayList<>();
+        List<boolean[]> folderStates = new ArrayList<>();
+        if (folders.isEmpty()) {
+            Label empty = new Label("没有可用的收藏夹（可能未登录或网络异常）");
+            empty.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:12px;");
+            empty.setPadding(new Insets(10, 6, 10, 6));
+            rows.getChildren().add(empty);
+        }
+        for (FavFolderWithState f : folders) {
+            final boolean[] sel = {f.faved};
+            Node dot = createCustomCheckBox(f.faved, v -> sel[0] = v);
+
+            Label name = new Label(f.title);
+            name.setStyle("-fx-text-fill:" + C_TEXT + ";-fx-font-size:13px;");
+            Label cnt = new Label(String.valueOf(f.count));
+            cnt.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+            Region gap = new Region();
+            HBox.setHgrow(gap, Priority.ALWAYS);
+
+            HBox row = new HBox(10, dot, name, gap, cnt);
+            row.setAlignment(Pos.CENTER_LEFT);
+            row.setPadding(new Insets(9, 10, 9, 10));
+            row.setStyle("-fx-background-color:transparent;-fx-background-radius:8;-fx-cursor:hand;");
+            row.setOnMouseEntered(e -> row.setStyle("-fx-background-color:" + rgba(C_PRIMARY, 0.06)
+                    + ";-fx-background-radius:8;-fx-cursor:hand;"));
+            row.setOnMouseExited(e -> row.setStyle("-fx-background-color:transparent;-fx-background-radius:8;-fx-cursor:hand;"));
+            // 点整行也能切换（点圆点本身的事件已被内部 consume）
+            row.setOnMouseClicked(e -> {
+                Object t = dot.getProperties().get("toggle");
+                if (t instanceof Runnable r) r.run();
+            });
+
+            folderIds.add(f.id);
+            folderStates.add(sel);
+            rows.getChildren().add(row);
+        }
+        ScrollPane sp = new ScrollPane(rows);
+        sp.setFitToWidth(true);
+        sp.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        sp.setStyle("-fx-background-color:transparent;-fx-background:transparent;-fx-padding:0 8;");
+        VBox.setVgrow(sp, Priority.ALWAYS);
+
+        // 底部
+        Label tip = new Label("可多选");
+        tip.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        Region fSpacer = new Region();
+        HBox.setHgrow(fSpacer, Priority.ALWAYS);
+        Button ok = new Button("确定");
+        ok.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-text-fill:white;"
+                + "-fx-font-size:13px;-fx-padding:6 24;-fx-background-radius:16;-fx-cursor:hand;");
+        HBox footer = new HBox(10, tip, fSpacer, ok);
+        footer.setAlignment(Pos.CENTER_LEFT);
+        footer.setPadding(new Insets(8, 14, 14, 16));
+        ok.setOnAction(e -> {
+            List<Long> add = new ArrayList<>();
+            List<Long> del = new ArrayList<>();
+            for (int i = 0; i < folderIds.size(); i++) {
+                long id = folderIds.get(i);
+                boolean selected = folderStates.get(i)[0];
+                boolean was = favedFolderIds.contains(id);
+                if (selected && !was) add.add(id);
+                if (!selected && was) del.add(id);
+            }
+            st.close();
+            if (add.isEmpty() && del.isEmpty()) return;
+            applyFavSelection(aid, add, del);
+        });
+
+        VBox card = new VBox(header, sp, footer);
+        card.setStyle("-fx-background-color:" + C_PANEL + ";-fx-background-radius:14;"
+                + "-fx-border-color:" + C_BORDER + ";-fx-border-width:1;-fx-border-radius:14;"
+                + "-fx-effect:dropshadow(gaussian,rgba(31,41,55,0.28),24,0.10,0,6);");
+
+        // 无系统标题栏，允许拖动卡片移动窗口
+        final double[] drag = new double[2];
+        card.setOnMousePressed(e -> {
+            drag[0] = e.getScreenX();
+            drag[1] = e.getScreenY();
+        });
+        card.setOnMouseDragged(e -> {
+            st.setX(st.getX() + e.getScreenX() - drag[0]);
+            st.setY(st.getY() + e.getScreenY() - drag[1]);
+            drag[0] = e.getScreenX();
+            drag[1] = e.getScreenY();
+        });
+
+        // 四周留白给投影；scene 透明，圆角外不会出现白底
+        StackPane holder = new StackPane(card);
+        holder.setPadding(new Insets(16));
+        holder.setStyle("-fx-background-color:transparent;");
+        Scene scene = new Scene(holder, 392, 492);
+        scene.setFill(Color.TRANSPARENT);
+        st.setScene(scene);
+
+        // 点击主窗口任意位置自动关闭（窗口本身非模态，事件才能传到主窗口）
+        if (primaryStage != null && primaryStage.getScene() != null) {
+            Scene ownerScene = primaryStage.getScene();
+            javafx.event.EventHandler<MouseEvent> outside =
+                    e -> { if (st.isShowing()) st.close(); };
+            ownerScene.addEventFilter(MouseEvent.MOUSE_PRESSED, outside);
+            st.setOnHidden(e -> ownerScene.removeEventFilter(MouseEvent.MOUSE_PRESSED, outside));
+        }
+        st.show();
+    }
+
+    /** 提交收藏变更（add_media_ids / del_media_ids 均支持逗号分隔多个收藏夹） */
+    private void applyFavSelection(long aid, List<Long> add, List<Long> del) {
+        String csrf = cookieValue(biliCookie, "bili_jct");
+        if (csrf == null || csrf.isEmpty()) {
+            showSimpleAlert("登录信息缺少 csrf，请退出后重新登录");
+            return;
+        }
+        final String csrfToken = csrf;
+        new Thread(() -> {
+            try {
+                Map<String, String> form = new LinkedHashMap<>();
+                form.put("rid", String.valueOf(aid));
+                form.put("type", "2");
+                if (!add.isEmpty()) form.put("add_media_ids", joinIds(add));
+                if (!del.isEmpty()) form.put("del_media_ids", joinIds(del));
+                form.put("csrf", csrfToken);
+                String resp = biliPostForm("https://api.bilibili.com/x/v3/fav/resource/deal", form);
+                int code = extractJsonInt(resp, "code");
+                javafx.application.Platform.runLater(() -> {
+                    if (code == 0) {
+                        // 成功静默：不弹提示，只刷新图标状态
+                        refreshActionsForce();
+                    } else {
+                        showSimpleAlert("操作失败（code=" + code + "）");
+                    }
+                });
+            } catch (Exception ex) {
+                javafx.application.Platform.runLater(() -> showSimpleAlert("网络错误：" + ex.getMessage()));
+            }
+        }, "bili-fav-apply").start();
+    }
+
+    /** 取消当前视频在所有收藏夹中的收藏 */
+    private void removeFromAllFavFolders() {
+        List<Long> ids = new ArrayList<>(favedFolderIds);
+        if (ids.isEmpty()) return;
+        applyFavSelection(currentAid, new ArrayList<>(), ids);
+    }
+
+    /** 强制重新拉取当前曲目的点赞/收藏状态 */
+    private void refreshActionsForce() {
+        String bvid = currentBvid;
+        if (bvid == null) return;
+        actionsBvid = null;
+        refreshVideoActions(bvid);
+    }
+
+    private static String joinIds(List<Long> ids) {
+        StringBuilder sb = new StringBuilder();
+        for (Long id : ids) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(id);
+        }
+        return sb.toString();
+    }
+
+    /** 收藏夹列表 + 该视频是否已收藏（接口带 rid/type 时返回 fav_state） */
+    private List<FavFolderWithState> fetchFavFoldersWithState(long mid, long aid) {
+        List<FavFolderWithState> out = new ArrayList<>();
+        try {
+            String json = biliGet("https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=" + mid
+                    + "&rid=" + aid + "&type=2");
+            if (!json.contains("\"code\":0")) return out;
+            int listIdx = json.indexOf("\"list\":[");
+            if (listIdx < 0) return out;
+            int arrStart = json.indexOf('[', listIdx);
+            int arrEnd = findJsonArrayEnd(json, arrStart);
+            if (arrEnd < 0) return out;
+            List<String> objs = new ArrayList<>();
+            sliceJsonObjects(json.substring(arrStart, arrEnd), objs);
+            for (String obj : objs) {
+                long fid = findLong(obj, "\"id\"");
+                String t = findString(obj, "title");
+                long mc = findLong(obj, "\"media_count\"");
+                long favState = findLong(obj, "\"fav_state\"");
+                if (fid > 0 && t != null && !t.isEmpty()) {
+                    FavFolderWithState f = new FavFolderWithState();
+                    f.id = fid;
+                    f.title = t;
+                    f.count = (int) mc;
+                    f.faved = favState == 1;
+                    out.add(f);
+                }
+            }
+        } catch (Exception e) {
+            System.out.println("[fav] list-all 获取失败: " + e.getMessage());
+        }
+        return out;
+    }
+
+    /** 收藏夹条目 + 当前视频是否已收藏 */
+    private static class FavFolderWithState {
+        long id;
+        String title;
+        int count;
+        boolean faved;
+    }
+
+    private String biliGet(String urlStr) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setConnectTimeout(8_000);
+        conn.setReadTimeout(20_000);
+        conn.setRequestMethod("GET");
+        conn.setRequestProperty("User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+        conn.setRequestProperty("Referer", "https://www.bilibili.com/");
+        if (biliCookie != null && !biliCookie.isBlank()) conn.setRequestProperty("Cookie", biliCookie);
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+        } finally {
+            conn.disconnect();
+        }
+        return sb.toString();
+    }
+
+    private String biliPostForm(String urlStr, Map<String, String> form) throws Exception {
+        StringBuilder body = new StringBuilder();
+        for (Map.Entry<String, String> e : form.entrySet()) {
+            if (body.length() > 0) body.append('&');
+            body.append(java.net.URLEncoder.encode(e.getKey(), StandardCharsets.UTF_8))
+                    .append('=')
+                    .append(java.net.URLEncoder.encode(e.getValue() == null ? "" : e.getValue(), StandardCharsets.UTF_8));
+        }
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setConnectTimeout(8_000);
+        conn.setReadTimeout(20_000);
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setRequestProperty("User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+        conn.setRequestProperty("Referer", "https://www.bilibili.com/");
+        conn.setRequestProperty("Origin", "https://www.bilibili.com");
+        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+        if (biliCookie != null && !biliCookie.isBlank()) conn.setRequestProperty("Cookie", biliCookie);
+        try (java.io.OutputStream os = conn.getOutputStream()) {
+            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+        } finally {
+            conn.disconnect();
+        }
+        return sb.toString();
+    }
+
+    private static String cookieValue(String cookie, String key) {
+        if (cookie == null) return null;
+        for (String kv : cookie.split(";")) {
+            String s = kv.trim();
+            if (s.startsWith(key + "=")) return s.substring(key.length() + 1);
+        }
+        return null;
+    }
+
+    private void showSimpleAlert(String msg) {
+        if (!javafx.application.Platform.isFxApplicationThread()) {
+            javafx.application.Platform.runLater(() -> showSimpleAlert(msg));
+            return;
+        }
+        Alert a = new Alert(Alert.AlertType.INFORMATION);
+        a.setTitle("提示");
+        a.setHeaderText(null);
+        a.setContentText(msg);
+        if (primaryStage != null) a.initOwner(primaryStage);
+        a.show();
     }
 
     /**
@@ -1840,9 +2683,15 @@ public class PlayerApp extends Application {
             query = currentBvid;
         }
         currentLyricQuery = query;
+        // 平台来源（网易云 → 酷狗 → QQ）都没搜到歌词时，最后退回本视频自带的 B 站字幕（AI 字幕/CC）；
+        // 未登录时接口拿不到字幕，自然跳过这一步。
+        final String bvidForSub = currentBvid;
+        final boolean canSubtitle = bvidForSub != null && !bvidForSub.isBlank()
+                && biliCookie != null && !biliCookie.isBlank();
         // 切到下一首时，新歌词由 LyricView 从最底部向上缓动滚入（换歌转场在 LyricView 内处理），
         // 不再硬跳到顶部。
-        lyricView.loadLyric(query, lyricSourceOrder);
+        lyricView.loadLyric(query, lyricSourceOrder, false,
+                canSubtitle ? () -> fetchBiliSubtitleLines(bvidForSub) : null);
         // 偏移已烘焙进该首歌的本地歌词文件；这里把"当前偏移"回显为文件里记录的累计偏移，
         // 不再盲目清零，否则切歌/重启后面板上会显示 +0.00s 而歌词其实已偏移。
         lyricSessionOffset = lyricView.getAppliedOffset();
@@ -1850,6 +2699,82 @@ public class PlayerApp extends Application {
         // 切歌后无条件刷新来源列表：无论设置面板开/关都更新后台数据，
         // 面板开着立即看到新来源，关着时下次打开也已是新曲目数据。
         refreshLyricSources();
+    }
+
+    /**
+     * 读取视频自带的字幕（B 站 AI 字幕 / UP 主上传的 CC），转成歌词行。
+     * 流程：view 接口取 cid → player/v2 取 subtitles 列表 → 挑中文字幕下载 JSON
+     * （body 里每条是 {from,to,content}，单位秒）→ 转成歌词行。任何一步失败都返回空列表，
+     * 由调用方回退到按歌名搜音乐平台。AI 字幕需要登录态，未登录时接口不会返回字幕。
+     */
+    private List<LyricView.LyricLine> fetchBiliSubtitleLines(String bvid) {
+        List<LyricView.LyricLine> out = new ArrayList<>();
+        try {
+            long cid = cidOf(bvid);
+            if (cid <= 0) return out;
+            String json = biliGet("https://api.bilibili.com/x/player/v2?bvid=" + bvid + "&cid=" + cid);
+            int idx = json.indexOf("\"subtitles\":");
+            if (idx < 0) return out;                       // 该视频没有字幕
+            int arrStart = json.indexOf('[', idx);
+            if (arrStart < 0) return out;
+            int arrEnd = findJsonArrayEnd(json, arrStart);
+            if (arrEnd < 0) return out;
+            List<String> objs = new ArrayList<>();
+            sliceJsonObjects(json.substring(arrStart, arrEnd), objs);
+            String url = null;
+            // 优先中文（ai-zh=AI 中文，zh-CN/zh-Hans=人工字幕），否则退回第一个可用字幕
+            for (String obj : objs) {
+                String lan = findString(obj, "lan");
+                String su = findString(obj, "subtitle_url");
+                if (su == null || su.isBlank()) continue;
+                if (url == null) url = su;
+                if (lan != null && (lan.startsWith("ai-zh") || lan.startsWith("zh"))) { url = su; break; }
+            }
+            if (url == null) return out;
+            if (url.startsWith("//")) url = "https:" + url;
+            else if (url.startsWith("http://")) url = "https://" + url.substring(7);
+            String sub = biliGet(url);                     // 字幕 JSON，接口返回的是协议相对地址
+            int bodyIdx = sub.indexOf("\"body\":");
+            if (bodyIdx < 0) return out;
+            int bStart = sub.indexOf('[', bodyIdx);
+            if (bStart < 0) return out;
+            int bEnd = findJsonArrayEnd(sub, bStart);
+            if (bEnd < 0) return out;
+            List<String> bodies = new ArrayList<>();
+            sliceJsonObjects(sub.substring(bStart, bEnd), bodies);
+            for (String o : bodies) {
+                String text = extractJsonStr(o, "content");
+                if (text == null) continue;
+                text = text.replace('\n', ' ').trim();
+                if (text.isEmpty()) continue;
+                double from = jsonDouble(o, "from");
+                double to = jsonDouble(o, "to");
+                if (to <= from) to = from + 1.0;
+                out.add(new LyricView.LyricLine(text, from, to));
+            }
+            System.out.println("[lyric] B站字幕 " + bvid + " → " + out.size() + " 行");
+        } catch (Exception e) {
+            System.out.println("[lyric] 读取B站字幕失败: " + e.getMessage());
+        }
+        return out;
+    }
+
+    /** 取视频首个分P的 cid（音乐视频只有一 P，字幕接口按 cid 给） */
+    private long cidOf(String bvid) {
+        try {
+            String json = biliGet("https://api.bilibili.com/x/web-interface/view?bvid=" + bvid);
+            Long cid = findStringLong(json, "\"cid\"");
+            return cid == null ? 0L : cid;
+        } catch (Exception e) {
+            return 0L;
+        }
+    }
+
+    /** 读 JSON 里的浮点数字段（字幕的 from/to 是秒，带小数） */
+    private static double jsonDouble(String json, String key) {
+        Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?[0-9]+(?:\\.[0-9]+)?)")
+                .matcher(json);
+        return m.find() ? Double.parseDouble(m.group(1)) : 0;
     }
 
     // ==================== 播放页歌名编辑 ====================
@@ -1874,6 +2799,7 @@ public class PlayerApp extends Application {
         leftTitle.setPrefColumnCount(Math.max(10, currentResolvedTitle.length() + 2));
         leftTitle.setEditable(currentTitleKey != null);
         applyLeftTitleFont();
+        refreshVideoActions(bvid);
     }
     /** 英文歌名用 Unicode 数学粗斜体显示，中文/混合歌名用系统默认字体；编辑态一律显示逻辑文字 */
     private void applyLeftTitleFont() {
@@ -1985,16 +2911,14 @@ public class PlayerApp extends Application {
             rightLyricLayer.setPadding(showLyric ? Insets.EMPTY : new Insets(10));
         }
         if (lyricGearBtn != null) {
-            lyricGearBtn.setVisible(showLyric);
-            lyricGearBtn.setManaged(showLyric);
+            // 列表模式也保留歌词设置入口（列表模式下同样可以调歌词样式/来源/偏移）
+            lyricGearBtn.setVisible(true);
+            lyricGearBtn.setManaged(true);
         }
         if (foliaBtn != null) {
-            foliaBtn.setVisible(showLyric);
-            foliaBtn.setManaged(showLyric);
-        }
-        // 切到列表模式时关闭歌词设置独立窗口
-        if (!showLyric && lyricSettingsStage != null && lyricSettingsStage.isShowing()) {
-            lyricSettingsStage.hide();
+            // 列表模式同样保留 Folia 入口
+            foliaBtn.setVisible(true);
+            foliaBtn.setManaged(true);
         }
         if (playlistTitleLabel != null) {
             if (showLyric) {
@@ -2009,10 +2933,16 @@ public class PlayerApp extends Application {
             }
         }
 
-        Node current = rightBorderPane.getCenter();
-        Node target = showLyric ? rightLyricLayer : playlistLayer;
-        if (target != null && current != target) {
-            rightBorderPane.setCenter(target);
+        if (rightStack != null) {
+            // 索引 0 是内容层（列表/歌词），索引 1 是常驻的齿轮/F 覆盖层
+            Node target = showLyric ? rightLyricLayer : playlistLayer;
+            if (target != null) {
+                if (rightStack.getChildren().isEmpty()) {
+                    rightStack.getChildren().add(target);
+                } else if (rightStack.getChildren().get(0) != target) {
+                    rightStack.getChildren().set(0, target);
+                }
+            }
         }
 
         if (lyricView == null) return;
@@ -2254,7 +3184,7 @@ public class PlayerApp extends Application {
                 }
             double lum = sum / (double) Math.max(n, 1);
             // 浅背景（亮）→ 深色字；深背景（暗）→ 白色字（平滑过渡）
-            setTitleFillSmooth(lum > 140 ? Color.web("#1F2937") : Color.WHITE);
+            setTitleFillSmooth(lum > 140 ? themeColor("titleDark") : Color.WHITE);
         } catch (Throwable t) {
             // 截图失败（无头/无权限等）则维持默认深色，不影响功能
         }
@@ -2398,6 +3328,12 @@ public class PlayerApp extends Application {
         if (lyricSourceList == null) return;
         lyricSourceList.getChildren().clear();
 
+        // 置顶：本视频自带的 B 站字幕。已缓存的平台歌词不会自动被替换，这里可手动强制改用字幕
+        if (currentBvid != null && !currentBvid.isBlank()
+                && biliCookie != null && !biliCookie.isBlank()) {
+            lyricSourceList.getChildren().add(buildBiliSubtitleRow());
+        }
+
         int liveCount = 0;
         if (map != null) {
             for (Map.Entry<String, List<BiliUidLyricService.LyricCandidate>> en : map.entrySet()) {
@@ -2429,6 +3365,42 @@ public class PlayerApp extends Application {
             }
         }
         fitLyricSettingsStage();
+    }
+
+    /** 歌词来源列表置顶行：手动读取并应用本视频自带的 B 站字幕（AI 字幕 / CC） */
+    private Node buildBiliSubtitleRow() {
+        HBox head = new HBox(8);
+        head.setAlignment(Pos.CENTER_LEFT);
+        head.getStyleClass().add("lyric-row-head");
+        Label name = new Label("B站 AI 字幕");
+        name.getStyleClass().add("lyric-row-name");
+        Label cnt = new Label("");
+        cnt.getStyleClass().add("lyric-row-cnt");
+        Region sp = new Region();
+        HBox.setHgrow(sp, Priority.ALWAYS);
+        Button useBtn = new Button("使用");
+        useBtn.getStyleClass().add("lyric-use");
+        useBtn.setCursor(Cursor.HAND);
+        head.getChildren().addAll(name, cnt, sp, useBtn);
+
+        useBtn.setOnAction(e -> {
+            final String bvid = currentBvid;
+            if (bvid == null || lyricView == null) return;
+            useBtn.setDisable(true);
+            cnt.setText("正在读取字幕...");
+            new Thread(() -> {
+                List<LyricView.LyricLine> sub = fetchBiliSubtitleLines(bvid);
+                javafx.application.Platform.runLater(() -> {
+                    useBtn.setDisable(false);
+                    cnt.setText(sub.isEmpty() ? "该视频没有可用字幕" : ("共 " + sub.size() + " 行"));
+                    if (sub.isEmpty() || !bvid.equals(currentBvid)) return;
+                    lyricView.saveLines(sub);
+                    syncLyricRenderer();   // saveLines 不触发 onLoadResult，3D 悬浮窗需手动同步
+                    closeLyricSettings();
+                });
+            }, "bili-subtitle").start();
+        });
+        return head;
     }
 
     /** LyricView.LyricLine（秒）→ BiliUidLyricService.LyricLine（毫秒） */
@@ -2664,7 +3636,6 @@ public class PlayerApp extends Application {
         playlistScroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;-fx-border-color:transparent;");
         playlistScroll.setPadding(new Insets(0));
         VBox.setVgrow(playlistScroll, Priority.ALWAYS);
-        setupScrollbarGradient(playlistScroll);
         attachSmoothVerticalScroll(playlistScroll);
 
         fillPlaylistInto(listContainer, playlistScroll);
@@ -2715,9 +3686,9 @@ public class PlayerApp extends Application {
         }
         lyricBox.getChildren().add(lyricHint);
 
-        // 歌词设置按钮（齿轮）：仅在歌词模式下可见；点击展开悬浮设置面板
+        // 歌词设置按钮（齿轮）：点击展开悬浮设置面板。放在覆盖层里，列表模式也可见
         lyricGearBtn = new Button("⚙");
-        lyricGearBtn.setStyle("-fx-background-color:rgba(255,255,255,0.9);-fx-text-fill:" + C_PRIMARY +
+        lyricGearBtn.setStyle("-fx-background-color:" + rgba(C_PANEL, 0.9) + ";-fx-text-fill:" + C_PRIMARY +
                 ";-fx-background-radius:50%;-fx-font-size:18px;-fx-font-weight:bold;-fx-padding:7 12;-fx-cursor:hand;" +
                 "-fx-effect:dropshadow(gaussian,rgba(31,41,55,0.15),6,0,0,1);");
         lyricGearBtn.setCursor(Cursor.HAND);
@@ -2728,11 +3699,10 @@ public class PlayerApp extends Application {
         // 移到右下角，并使到右边与下边的距离相等
         StackPane.setAlignment(lyricGearBtn, Pos.BOTTOM_RIGHT);
         StackPane.setMargin(lyricGearBtn, new Insets(0, 4, 20, 0));
-        lyricBox.getChildren().add(lyricGearBtn);
 
         // Folia 全屏歌词视觉入口按钮：放在齿轮上方，强制正方形圆形
         foliaBtn = new Button("F");
-        foliaBtn.setStyle("-fx-background-color:rgba(255,255,255,0.9);-fx-text-fill:" + C_PRIMARY +
+        foliaBtn.setStyle("-fx-background-color:" + rgba(C_PANEL, 0.9) + ";-fx-text-fill:" + C_PRIMARY +
                 ";-fx-background-radius:50%;-fx-font-size:18px;-fx-font-weight:bold;"
                 + "-fx-padding:0;-fx-cursor:hand;"
                 + "-fx-effect:dropshadow(gaussian,rgba(31,41,55,0.15),6,0,0,1);");
@@ -2745,11 +3715,10 @@ public class PlayerApp extends Application {
         attachTapFeedback(foliaBtn);
         foliaBtn.setOnAction(e -> openFoliaFullscreen());
         Tooltip foliaTip = new Tooltip("Folia 全屏歌词 · 原作者 Folia\n(非原创接入，仅用于本地视觉展示)");
-        foliaTip.setStyle("-fx-font-size:11px;-fx-background-color:rgba(30,30,30,0.9);-fx-text-fill:#ddd;-fx-padding:6 10;");
+        foliaTip.setStyle("-fx-font-size:11px;-fx-background-color:rgba(30,30,30,0.9);-fx-text-fill:" + theme("tooltipText") + ";-fx-padding:6 10;");
         foliaBtn.setTooltip(foliaTip);
         StackPane.setAlignment(foliaBtn, Pos.BOTTOM_RIGHT);
         StackPane.setMargin(foliaBtn, new Insets(0, 4, 64, 0));
-        lyricBox.getChildren().add(foliaBtn);
 
         // 歌词设置面板改为惰性单例：首次打开面板时再构建（见 openLyricSettings），
         // 避免每次切回播放页重建页面时产生"旧面板实例"导致来源列表刷新不到、偏移调不动。
@@ -2757,13 +3726,22 @@ public class PlayerApp extends Application {
         VBox.setVgrow(lyricBox, Priority.ALWAYS);
         lyricLayer.getChildren().add(lyricBox);
 
-        // ---- 两层叠放，按设置切换可见 ----
+        // 齿轮/F 按钮放到覆盖层：列表模式与歌词模式都能看到、可点击。
+        // pickOnBounds=false 让空白区域透传，不影响下面列表的点击。
+        StackPane panelOverlay = new StackPane();
+        panelOverlay.setPickOnBounds(false);
+        panelOverlay.getChildren().addAll(lyricGearBtn, foliaBtn);
+
+        // ---- 两层叠放 + 覆盖层，按设置切换可见 ----
         playlistLayer = tracksBox;
         rightLyricLayer = lyricLayer;
         rightBorderPane = right;
+        rightStack = new StackPane();
+        rightStack.getChildren().addAll(
+                lyricModeActiveProp.get() ? lyricLayer : tracksBox, panelOverlay);
 
         right.setTop(playlistTitleLabel);
-        right.setCenter(lyricModeActiveProp.get() ? lyricLayer : tracksBox);
+        right.setCenter(rightStack);
         applyPlayPageDisplay();
         return right;
     }
@@ -2890,6 +3868,34 @@ public class PlayerApp extends Application {
         return title.trim().isEmpty() ? "未知标题" : title.trim();
     }
 
+    /** 从列表行开始播放：queue 非空时锁定该队列（搜索结果），否则按当前展示的收藏夹 */
+    private void startPlaybackFromRow(FavVideo video, List<FavVideo> queue) {
+        if (video == null) return;
+        currentBvid = video.bvid;
+        if (queue != null) playingQueue = queue; else bindQueueFromView(video);
+        setCoverImage(null);
+        loadAndSetCover(video.bvid);
+        applyLeftTitle(video.bvid, video.title);
+        currentFavVideo = video;
+        leftArtist.setText(video.upName == null || video.upName.isBlank() ? "未知歌手" : video.upName);
+        loadLyricForCurrent();   // 必须在 setText 之后
+        leftTime.setText("0:00 / " + video.durationStr());
+        progressSlider.setMax(1);
+        progressSlider.setValue(0);
+        lastKnownTotal = 0; // ★ 重置
+        setPlayIcon(true);
+
+        pauseOnReady = false; // 用户主动播放，取消"就绪即暂停"
+        if (audioPlayer != null) {
+            audioPlayer.playBvid(video.bvid);
+        }
+        if (playNavButton != null) playNavButton.getToggle().setSelected(true);
+        rememberPlayback(video.bvid);
+
+        refreshRightPlaylistSelection();
+        refreshSearchSelection();
+    }
+
     private HBox createBiliListRow(FavVideo video) {
         HBox row = new HBox(8);
         row.setPadding(new Insets(6, 10, 6, 6));
@@ -2969,27 +3975,7 @@ public class PlayerApp extends Application {
 
         wrapper.setOnMouseClicked(e -> {
             System.out.println("[playlist] 选择视频: " + video.title + " (" + video.bvid + ")");
-            currentBvid = video.bvid;
-            bindQueueFromView(video);
-            setCoverImage(null);
-            loadAndSetCover(video.bvid);
-            applyLeftTitle(video.bvid, video.title);
-            currentFavVideo = video;
-            leftArtist.setText(video.upName);
-            loadLyricForCurrent();   // 必须在 setText 之后
-            leftTime.setText("0:00 / " + video.durationStr());
-            progressSlider.setMax(1); progressSlider.setValue(0);
-            lastKnownTotal = 0; // ★ 重置
-            setPlayIcon(true);
-
-            pauseOnReady = false; // 用户主动播放，取消"就绪即暂停"
-            if (audioPlayer != null) {
-                audioPlayer.playBvid(video.bvid);
-            }
-            if (playNavButton != null) playNavButton.getToggle().setSelected(true);
-            rememberPlayback(video.bvid);
-
-            refreshRightPlaylistSelection();
+            startPlaybackFromRow(video, null);
 
             wrapper.setOpacity(0.6);
             Timeline tl = new Timeline(
@@ -3012,9 +3998,10 @@ public class PlayerApp extends Application {
                 boolean match = currentBvid != null && currentBvid.equals(bvid);
                 if (bar instanceof Region leftBar) {
                     leftBar.setVisible(match);
+                    leftBar.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-background-radius:2;");
                 }
                 // 圆角 6 与外框 hoverFrame 的 CornerRadii(6) 保持一致
-                row.setStyle("-fx-background-color:" + (match ? "#E8F3FF" : "transparent")
+                row.setStyle("-fx-background-color:" + (match ? rgba(C_PRIMARY, 0.10) : "transparent")
                         + ";-fx-background-radius:6;-fx-cursor:hand;");
             }
         }
@@ -3024,9 +4011,10 @@ public class PlayerApp extends Application {
         Object bar = wrapper.getProperties().get("leftBar");
         if (bar instanceof Region leftBar) {
             leftBar.setVisible(selected);
+            leftBar.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-background-radius:2;");
         }
         // 圆角 6 与外框 hoverFrame 的 CornerRadii(6) 保持一致
-        wrapper.setStyle("-fx-background-color:" + (selected ? "#E8F3FF" : "transparent")
+        wrapper.setStyle("-fx-background-color:" + (selected ? rgba(C_PRIMARY, 0.10) : "transparent")
                 + ";-fx-background-radius:6;-fx-cursor:hand;");
     }
 
@@ -3288,7 +4276,7 @@ public class PlayerApp extends Application {
         Label label = new Label(text);
         label.setFont(Font.font(Font.getDefault().getFamily(), index == 0 ? FontWeight.BOLD : FontWeight.NORMAL, 13));
         // 内联样式固定文字色，优先级高于任何 CSS，避免被意外覆盖成白色
-        label.setStyle("-fx-text-fill:" + (index == 0 ? "#0B3D91" : C_TEXT) + ";");
+        label.setStyle("-fx-text-fill:" + (index == 0 ? theme("selectedText") : C_TEXT) + ";");
         HBox.setHgrow(label, Priority.ALWAYS);
 
         Region leftBar = new Region();
@@ -3309,7 +4297,7 @@ public class PlayerApp extends Application {
 
         // 选中态的淡蓝背景：单独一层，用 opacity 做淡入淡出（原先是 setStyle 硬切，无法过渡）
         Region activeBg = new Region();
-        activeBg.setStyle("-fx-background-color:#E8F3FF;-fx-background-radius:8;");
+        activeBg.setStyle("-fx-background-color:" + theme("selectedBg") + ";-fx-background-radius:8;");
         activeBg.setOpacity(index == 0 ? 1 : 0);
         activeBg.setMouseTransparent(true);
 
@@ -3373,7 +4361,7 @@ public class PlayerApp extends Application {
         anim.play();
 
         // 选中态：深蓝粗体文字 + 淡蓝底 + 左竖条区分；未选中深灰；清晰可读，不用白色
-        label.setStyle("-fx-text-fill:" + (active ? "#0B3D91" : C_TEXT) + ";");
+        label.setStyle("-fx-text-fill:" + (active ? theme("selectedText") : C_TEXT) + ";");
         label.setFont(Font.font(Font.getDefault().getFamily(), active ? FontWeight.BOLD : FontWeight.NORMAL, 13));
         if (!active) hoverBg.setOpacity(0);
     }
@@ -3470,7 +4458,6 @@ public class PlayerApp extends Application {
         // 下沿不留白：列表内容一直延申到卡片边缘（上/左/右仍留 10px 内边距）
         scroll.setPadding(new Insets(10, 10, 0, 10));
         VBox.setVgrow(scroll, Priority.ALWAYS);
-        setupScrollbarGradient(scroll);
         attachSmoothVerticalScroll(scroll);
 
         VBox card = new VBox(10);
@@ -3592,7 +4579,6 @@ public class PlayerApp extends Application {
         scroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;-fx-border-color:transparent;");
         scroll.setPadding(new Insets(6, 10, 10, 10));
         VBox.setVgrow(scroll, Priority.ALWAYS);
-        setupScrollbarGradient(scroll);
         attachSmoothVerticalScroll(scroll);
 
         HBox top = new HBox(10, filterCombo);
@@ -3735,7 +4721,6 @@ public class PlayerApp extends Application {
         scroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;-fx-border-color:transparent;");
         scroll.setPadding(new Insets(10));
         VBox.setVgrow(scroll, Priority.ALWAYS);
-        setupScrollbarGradient(scroll);
         attachSmoothVerticalScroll(scroll);
 
         VBox body = new VBox(0, top, scroll);
@@ -4223,11 +5208,11 @@ public class PlayerApp extends Application {
 
     // ==================== 自定义 Cell ====================
     private static class SmoothFavListCell extends ListCell<FavFolder> {
-        private final ObjectProperty<Color> bg = new SimpleObjectProperty<>(Color.web("#FFFFFF"));
+        private final ObjectProperty<Color> bg = new SimpleObjectProperty<>(themeColor("white"));
         private Timeline colorAnim;
 
         SmoothFavListCell() {
-            setTextFill(Color.web("#374151"));
+            setTextFill(themeColor("favCellText"));
             setFont(Font.font(12));
             setPadding(new Insets(7, 12, 7, 12));
             // 固定行高：未选中收藏夹时按钮区单元格是空的，高度会塌成 padding 高度，
@@ -4239,7 +5224,7 @@ public class PlayerApp extends Application {
 
             hoverProperty().addListener((obs, wasHover, isHover) -> {
                 if (isSelected()) return;
-                animateBgTo(isHover ? Color.web("#E8F1FA") : Color.web("#FFFFFF"));
+                animateBgTo(isHover ? themeColor("rightBg") : themeColor("white"));
             });
         }
 
@@ -4252,8 +5237,8 @@ public class PlayerApp extends Application {
                 return;
             }
             setText(item.title + " (" + item.count + ")");
-            if (isSelected()) animateBgTo(Color.web("#E3F0FE"));
-            else if (!isHover()) animateBgTo(Color.web("#FFFFFF"));
+            if (isSelected()) animateBgTo(themeColor("btnBg"));
+            else if (!isHover()) animateBgTo(themeColor("white"));
         }
 
         private void applyBg(Color c) {
@@ -4841,7 +5826,7 @@ public class PlayerApp extends Application {
                     avatarPlaceholder.setVisible(false);
                 } else {
                     avatarPlaceholder.setText("V");
-                    avatarPlaceholder.setStyle("-fx-background-color:#66BB6A;-fx-background-radius:50%;-fx-text-fill:white;-fx-font-size:16px;-fx-font-weight:bold;");
+                    avatarPlaceholder.setStyle("-fx-background-color:" + theme("avatarOnline") + ";-fx-background-radius:50%;-fx-text-fill:white;-fx-font-size:16px;-fx-font-weight:bold;");
                     avatarImg.setVisible(false);
                     avatarPlaceholder.setVisible(true);
                 }
@@ -4886,6 +5871,329 @@ public class PlayerApp extends Application {
         return p;
     }
 
+    // ==================== 搜索页 ====================
+
+    /** 搜索页：搜索卡片 + 结果卡片，视觉沿用设置页卡片风格 */
+    private HBox createSearchPage() {
+        HBox root = new HBox();
+        root.setStyle("-fx-background-color:transparent;");
+
+        VBox content = new VBox(14);
+        content.setPadding(new Insets(20, 24, 20, 24));
+
+        // ---- 搜索输入 ----
+        searchField = new TextField();
+        searchField.setPromptText("搜索 B 站视频、歌名或 UP 主");
+        searchField.setPrefHeight(36);
+        // 固定高度：结果列表出现/消失时不让输入框被布局压缩变细
+        searchField.setMinHeight(36);
+        searchField.setMaxHeight(36);
+        searchField.setStyle("-fx-background-color:" + rgba(C_PANEL, 0.94) + ";"
+                + "-fx-background-radius:8;"
+                + "-fx-border-color:" + theme("cardBorder") + ";"
+                + "-fx-border-radius:8;"
+                + "-fx-border-width:1;"
+                + "-fx-padding:0 12;"
+                + "-fx-font-size:13px;"
+                + "-fx-text-fill:" + C_TEXT + ";"
+                + "-fx-prompt-text-fill:" + C_SUB + ";");
+        HBox.setHgrow(searchField, Priority.ALWAYS);
+
+        Button searchBtn = new Button("搜索");
+        searchBtn.setPrefHeight(36);
+        searchBtn.setMinHeight(36);
+        searchBtn.setMaxHeight(36);
+        searchBtn.setStyle("-fx-background-color:" + C_PRIMARY + ";"
+                + "-fx-text-fill:white;"
+                + "-fx-font-size:13px;"
+                + "-fx-background-radius:8;"
+                + "-fx-padding:0 22;"
+                + "-fx-cursor:hand;");
+        attachBtnHover(searchBtn);   // 与播放页播放键相同的 hover 放大 + 阴影反馈
+        searchBtn.setOnAction(e -> {
+            // 与播放键点击一致的缩放回弹
+            searchBtn.setScaleX(0.97);
+            searchBtn.setScaleY(0.97);
+            searchBtn.setOpacity(0.93);
+            Timeline tl = new Timeline(
+                    new KeyFrame(Duration.ZERO,
+                            new KeyValue(searchBtn.scaleXProperty(), 0.97, Interpolator.EASE_OUT),
+                            new KeyValue(searchBtn.scaleYProperty(), 0.97, Interpolator.EASE_OUT),
+                            new KeyValue(searchBtn.opacityProperty(), 0.93, Interpolator.EASE_OUT)),
+                    new KeyFrame(Duration.millis(200),
+                            new KeyValue(searchBtn.scaleXProperty(), 1.0, Interpolator.EASE_OUT),
+                            new KeyValue(searchBtn.scaleYProperty(), 1.0, Interpolator.EASE_OUT),
+                            new KeyValue(searchBtn.opacityProperty(), 1.0, Interpolator.EASE_OUT)));
+            tl.play();
+            doSearch(searchField.getText());
+        });
+        searchField.setOnAction(e -> doSearch(searchField.getText()));
+
+        HBox inputRow = new HBox(10, searchField, searchBtn);
+        inputRow.setAlignment(Pos.CENTER_LEFT);
+        inputRow.setMinHeight(Region.USE_PREF_SIZE);
+        VBox searchCard = createSettingsCard("搜索", inputRow);
+        searchCard.setMaxWidth(Double.MAX_VALUE);
+
+        // ---- 结果 ----
+        searchStatusLabel = new Label("输入关键词后回车，或点右侧「搜索」");
+        searchStatusLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:12px;");
+        searchStatusLabel.setPadding(new Insets(0, 0, 8, 0));
+
+        searchResultsBox = new VBox(2);
+        VBox resultCard = createSettingsCard("搜索结果", searchStatusLabel, searchResultsBox);
+        resultCard.setMaxWidth(Double.MAX_VALUE);
+        VBox.setVgrow(resultCard, Priority.ALWAYS);
+
+        content.getChildren().addAll(searchCard, resultCard);
+        content.setFillWidth(true);
+        HBox.setHgrow(content, Priority.ALWAYS);
+        root.getChildren().add(content);
+
+        // 切走再回来：恢复上次的搜索结果
+        if (!searchResults.isEmpty()) {
+            renderSearchResults();
+            searchStatusLabel.setText("共 " + searchResults.size() + " 个结果");
+        }
+        return root;
+    }
+
+    private void doSearch(String keyword) {
+        if (searchStatusLabel == null || searchResultsBox == null) return;
+        String kw = keyword == null ? "" : keyword.trim();
+        if (kw.isEmpty()) {
+            searchStatusLabel.setText("请输入关键词");
+            return;
+        }
+        if (biliCookie == null || biliCookie.isBlank()) {
+            searchStatusLabel.setText("未登录 B 站：请先在「设置 → 账号管理」登录后再搜索");
+            return;
+        }
+        final int token = ++searchToken;
+        searchStatusLabel.setText("正在搜索「" + kw + "」...");
+        searchResultsBox.getChildren().clear();
+        searchResults.clear();
+        new Thread(() -> {
+            try {
+                List<FavVideo> list = searchBiliVideos(kw, 30);
+                javafx.application.Platform.runLater(() -> {
+                    if (token != searchToken) return;
+                    searchResults.clear();
+                    searchResults.addAll(list);
+                    renderSearchResults();
+                    searchStatusLabel.setText(list.isEmpty()
+                            ? "没有找到与「" + kw + "」相关的视频"
+                            : "共 " + list.size() + " 个结果");
+                });
+            } catch (Exception ex) {
+                javafx.application.Platform.runLater(() -> {
+                    if (token != searchToken) return;
+                    searchStatusLabel.setText("搜索失败：" + ex.getMessage());
+                });
+            }
+        }, "bili-search").start();
+    }
+
+    private void renderSearchResults() {
+        if (searchResultsBox == null) return;
+        searchResultsBox.getChildren().clear();
+        for (FavVideo v : searchResults) {
+            searchResultsBox.getChildren().add(createSearchResultRow(v));
+        }
+    }
+
+    /** 搜索结果行：标题 + UP/时长，hover/选中样式与播放页列表一致 */
+    private HBox createSearchResultRow(FavVideo video) {
+        Label title = new Label(resolveTitle(video.bvid, video.title));
+        title.setStyle("-fx-text-fill:" + C_TEXT + ";-fx-font-size:13px;");
+
+        String up = (video.upName == null || video.upName.isBlank()) ? "未知歌手" : video.upName;
+        Label sub = new Label(up + "  ·  " + video.durationStr());
+        sub.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+
+        VBox info = new VBox(2, title, sub);
+        info.setAlignment(Pos.CENTER_LEFT);
+        HBox.setHgrow(info, Priority.ALWAYS);
+
+        Region leftBar = new Region();
+        leftBar.setPrefSize(3, 28);
+        leftBar.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-background-radius:2;");
+        leftBar.setVisible(false);
+        leftBar.setMouseTransparent(true);
+        HBox.setMargin(leftBar, new Insets(0, 6, 0, 0));
+
+        HBox row = new HBox(8, leftBar, info);
+        row.setPadding(new Insets(6, 10, 6, 6));
+        row.setAlignment(Pos.CENTER_LEFT);
+        row.getProperties().put("leftBar", leftBar);
+        row.getProperties().put("bvid", video.bvid);
+        updateRowSelection(row, video.bvid.equals(currentBvid));
+
+        row.setOnMouseEntered(e -> {
+            if (!video.bvid.equals(currentBvid)) {
+                row.setStyle("-fx-background-color:" + rgba(C_PRIMARY, 0.10)
+                        + ";-fx-background-radius:6;-fx-cursor:hand;");
+            }
+        });
+        row.setOnMouseExited(e -> updateRowSelection(row, video.bvid.equals(currentBvid)));
+        row.setOnMouseClicked(e -> {
+            if (e.getButton() != javafx.scene.input.MouseButton.PRIMARY) return;
+            // 用快照绑定连播队列：之后重新搜索会清空 searchResults，不能把正在播放的队列一起改掉
+            startPlaybackFromRow(video, new ArrayList<>(searchResults));
+        });
+        return row;
+    }
+
+    private void refreshSearchSelection() {
+        if (searchResultsBox == null) return;
+        for (var node : searchResultsBox.getChildren()) {
+            if (node instanceof HBox row) {
+                Object bvid = row.getProperties().get("bvid");
+                updateRowSelection(row, currentBvid != null && currentBvid.equals(bvid));
+            }
+        }
+    }
+
+    /** 调用 B 站视频搜索接口（WBI 签名），返回结果列表 */
+    private List<FavVideo> searchBiliVideos(String keyword, int pageSize) throws Exception {
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("search_type", "video");
+        params.put("keyword", keyword);
+        params.put("page", "1");
+        params.put("page_size", String.valueOf(pageSize));
+        params.put("order", "totalrank");
+        // wbiSign 内部按 key 排序并用原始值签名，发送前再把值做 URL 编码
+        String signed = BiliAudioFetcher.wbiSign(params);
+        String urlStr = "https://api.bilibili.com/x/web-interface/wbi/search/type?"
+                + encodeQueryValues(signed);
+
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setConnectTimeout(8_000);
+        conn.setReadTimeout(20_000);
+        conn.setRequestMethod("GET");
+        conn.setRequestProperty("User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+        conn.setRequestProperty("Referer", "https://www.bilibili.com/");
+        if (biliCookie != null && !biliCookie.isBlank()) conn.setRequestProperty("Cookie", biliCookie);
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+        } finally {
+            conn.disconnect();
+        }
+        String body = sb.toString();
+
+        java.util.regex.Matcher cm = Pattern.compile("\"code\"\\s*:\\s*(-?\\d+)").matcher(body);
+        int code = cm.find() ? Integer.parseInt(cm.group(1)) : -1;
+        if (code != 0) {
+            String msg = extractJsonStr(body, "message");
+            String text = "code=" + code + (msg != null && !msg.isEmpty() ? " " + msg : "");
+            if (code == -352 || code == -412) text += "（被风控拦截，请重新登录后重试）";
+            throw new RuntimeException(text);
+        }
+
+        List<FavVideo> out = new ArrayList<>();
+        // 每个条目以 {"type":"video" 开头。注意 author 字段在 bvid 之前，按 bvid 切分会把作者串到下一首，
+        // 所以这里按条目边界切分再各自取字段。
+        java.util.regex.Matcher tm = Pattern.compile("\\{\\s*\"type\"\\s*:\\s*\"video\"").matcher(body);
+        List<Integer> starts = new ArrayList<>();
+        while (tm.find()) starts.add(tm.start());
+        for (int i = 0; i < starts.size() && out.size() < pageSize; i++) {
+            int s = starts.get(i);
+            int e = (i + 1 < starts.size()) ? starts.get(i + 1) : body.length();
+            String chunk = body.substring(s, e);
+            String bvid = extractJsonStr(chunk, "bvid");
+            if (bvid == null || !bvid.startsWith("BV")) continue;
+            String title = stripSearchHtml(extractJsonStr(chunk, "title"));
+            String author = stripSearchHtml(extractJsonStr(chunk, "author"));
+            String durStr = extractJsonStr(chunk, "duration");
+            int sec = durStr != null ? parseSearchDuration(durStr) : extractJsonInt(chunk, "duration");
+            out.add(new FavVideo(bvid, title, author, sec));
+        }
+        return out;
+    }
+
+    /** 把 query string 的值做 URL 编码（key 与 w_rid 保持不变） */
+    private static String encodeQueryValues(String query) {
+        StringBuilder sb = new StringBuilder();
+        for (String kv : query.split("&")) {
+            if (kv.isEmpty()) continue;
+            int eq = kv.indexOf('=');
+            String k = eq < 0 ? kv : kv.substring(0, eq);
+            String v = eq < 0 ? "" : kv.substring(eq + 1);
+            if (sb.length() > 0) sb.append('&');
+            sb.append(k).append('=')
+                    .append(java.net.URLEncoder.encode(v, StandardCharsets.UTF_8).replace("+", "%20"));
+        }
+        return sb.toString();
+    }
+
+    /** 搜索结果标题带 <em class="keyword"> 高亮标签，这里去掉标签并还原实体 */
+    private static String stripSearchHtml(String s) {
+        if (s == null) return "";
+        // 接口会把 < > 转成 u003c / u003e 形式的 Unicode 转义，先还原成字符
+        String t = decodeUnicodeEscapes(s);
+        // 再还原实体、最后去标签：接口有时返回 &lt;em ...&gt; 形式，
+        // 顺序反了会先把实体解码成标签文字，导致标题里露出 <em class="keyword"> 代码
+        t = t.replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&quot;", "\"").replace("&apos;", "'")
+                .replace("&#39;", "'").replace("&#x27;", "'")
+                .replace("&nbsp;", " ");
+        t = t.replaceAll("<[^>]+>", "");
+        t = t.replaceAll("&#x?[0-9a-fA-F]+;", "");   // 残留的数字实体直接去掉，避免露出代码
+        t = t.replace("&amp;", "&");
+        return t.trim();
+    }
+
+    /** 还原 JSON/JS 风格的 Unicode 转义（反斜杠 + u + 4 位十六进制） */
+    private static String decodeUnicodeEscapes(String s) {
+        if (s == null || s.indexOf('\\') < 0) return s;
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\' && i + 5 < s.length()
+                    && (s.charAt(i + 1) == 'u' || s.charAt(i + 1) == 'U')) {
+                try {
+                    sb.append((char) Integer.parseInt(s.substring(i + 2, i + 6), 16));
+                    i += 5;
+                    continue;
+                } catch (NumberFormatException ignored) {
+                    // 不是合法转义，原样输出
+                }
+            }
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private static int parseSearchDuration(String s) {
+        if (s == null || s.isEmpty()) return 0;
+        String[] p = s.split(":");
+        try {
+            if (p.length == 2) return Integer.parseInt(p[0].trim()) * 60 + Integer.parseInt(p[1].trim());
+            if (p.length == 3) return Integer.parseInt(p[0].trim()) * 3600
+                    + Integer.parseInt(p[1].trim()) * 60 + Integer.parseInt(p[2].trim());
+        } catch (Exception ignored) {}
+        return 0;
+    }
+
+    private static int extractJsonInt(String json, String key) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                "\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*(\\d+)").matcher(json);
+        return m.find() ? Integer.parseInt(m.group(1)) : 0;
+    }
+
+    /** #RRGGBB → rgba(r,g,b,a) 字符串，供内联样式使用 */
+    private static String rgba(String hex, double a) {
+        Color c = Color.web(hex);
+        return String.format("rgba(%d,%d,%d,%.2f)",
+                (int) Math.round(c.getRed() * 255),
+                (int) Math.round(c.getGreen() * 255),
+                (int) Math.round(c.getBlue() * 255), a);
+    }
+
     /**
      * 让列表 ScrollPane 支持鼠标滚轮平滑滚动：拦截默认滚动，用短动画把 vvalue 缓动到目标位置，
      * 连续滚动时目标累加，避免生硬跳变（"闪一下"）。不影响原有的滚动到底懒加载监听。
@@ -4917,39 +6225,6 @@ public class PlayerApp extends Application {
         });
     }
 
-    private void setupScrollbarGradient(ScrollPane scroll) {
-        final int[] LIGHT_RGB = {187, 222, 251};
-        final int[] DEEP_RGB = {66, 165, 245};
-        scroll.skinProperty().addListener((obs, oldSkin, newSkin) -> {
-            if (newSkin == null) return;
-            Platform.runLater(() -> {
-                Node thumbNode = scroll.lookup(".scroll-bar:vertical .thumb");
-                if (!(thumbNode instanceof Region thumb)) return;
-                thumb.setBackground(new Background(new BackgroundFill(
-                        Color.web("#BBDEFB"), new CornerRadii(5), Insets.EMPTY)));
-                thumb.hoverProperty().addListener((hObs, wasHover, isHover) -> {
-                    int[] st = isHover ? LIGHT_RGB : DEEP_RGB;
-                    int[] ed = isHover ? DEEP_RGB : LIGHT_RGB;
-                    long dur = (long) ((isHover ? 180 : 250) * 1_000_000);
-                    long start = System.nanoTime();
-                    AnimationTimer timer = new AnimationTimer() {
-                        @Override
-                        public void handle(long now) {
-                            double frac = (now - start) / (double) dur;
-                            if (frac > 1.0) frac = 1.0;
-                            int r = (int) (st[0] + (ed[0] - st[0]) * frac), g = (int) (st[1] + (ed[1] - st[1]) * frac), b = (int) (st[2] + (ed[2] - st[2]) * frac);
-                            // 用 setBackground 而非 setStyle：setStyle 每帧都要重解析 CSS 字符串并重排父链
-                            thumb.setBackground(new Background(new BackgroundFill(
-                                    Color.rgb(r, g, b), new CornerRadii(5), Insets.EMPTY)));
-                            if (frac >= 1.0) stop();
-                        }
-                    };
-                    timer.start();
-                });
-            });
-        });
-    }
-
     private void styleCircleBtn(Button btn, boolean primary, int size) {
         btn.setMinWidth(size); btn.setMaxWidth(size); btn.setMinHeight(size); btn.setMaxHeight(size);
         if (primary)
@@ -4972,7 +6247,7 @@ public class PlayerApp extends Application {
         fade.setCycleCount(1);
         btn.setOnMouseEntered(e -> {
             fade.getKeyFrames().setAll(new KeyFrame(Duration.millis(160),
-                    new KeyValue(bg, isClose ? Color.web("#E53935", 0.85) : Color.web("#FFFFFF", 0.15), Interpolator.EASE_OUT)));
+                    new KeyValue(bg, isClose ? themeColor("dangerClose", 0.85) : Color.web(theme("white"), 0.15), Interpolator.EASE_OUT)));
             fade.play();
         });
         btn.setOnMouseExited(e -> {
@@ -5106,7 +6381,7 @@ public class PlayerApp extends Application {
         settingsContentArea.setStyle("-fx-background-color:transparent;");
         // 右侧留 16px 间距：把滚动条从窗口右缘挪进来，避免点滚动条时触发边缘缩放（EDGE=10）
         settingsContentArea.setPadding(new Insets(0, 16, 0, 0));
-        switchSettingsTab(0);
+        switchSettingsTab(currentSettingsTab);
 
         root.getChildren().addAll(sidebar, settingsContentArea);
         return root;
@@ -5120,7 +6395,7 @@ public class PlayerApp extends Application {
         sidebar.setStyle("-fx-background-color:transparent;");
         sidebar.setPadding(new Insets(16, 8, 16, 12));
 
-        String[] categories = {"播放设置", "歌词设置", "账号管理", "外观设置", "快捷键", "关于"};
+        String[] categories = {"播放设置", "歌词设置", "账号管理", "外观设置", "快捷键", "工具箱", "关于"};
         for (int i = 0; i < categories.length; i++) {
             sidebar.getChildren().add(createSettingsNavItem(categories[i], i));
         }
@@ -5136,7 +6411,7 @@ public class PlayerApp extends Application {
         Label label = new Label(text);
         label.setFont(Font.font(Font.getDefault().getFamily(), index == 0 ? FontWeight.BOLD : FontWeight.NORMAL, 13));
         // 内联样式固定文字色，优先级高于任何 CSS，避免被意外覆盖成白色
-        label.setStyle("-fx-text-fill:" + (index == 0 ? "#0B3D91" : C_TEXT) + ";");
+        label.setStyle("-fx-text-fill:" + (index == 0 ? theme("selectedText") : C_TEXT) + ";");
         HBox.setHgrow(label, Priority.ALWAYS);
 
         Region leftBar = new Region();
@@ -5157,7 +6432,7 @@ public class PlayerApp extends Application {
 
         // 选中态的淡蓝背景：单独一层，用 opacity 做淡入淡出（原先是 setStyle 硬切，无法过渡）
         Region activeBg = new Region();
-        activeBg.setStyle("-fx-background-color:#E8F3FF;-fx-background-radius:8;");
+        activeBg.setStyle("-fx-background-color:" + theme("selectedBg") + ";-fx-background-radius:8;");
         activeBg.setOpacity(index == 0 ? 1 : 0);
         activeBg.setMouseTransparent(true);
 
@@ -5225,7 +6500,7 @@ public class PlayerApp extends Application {
         anim.play();
 
         // 选中态：深蓝粗体文字 + 淡蓝底 + 左竖条区分；未选中深灰；清晰可读，不用白色
-        label.setStyle("-fx-text-fill:" + (active ? "#0B3D91" : C_TEXT) + ";");
+        label.setStyle("-fx-text-fill:" + (active ? theme("selectedText") : C_TEXT) + ";");
         label.setFont(Font.font(Font.getDefault().getFamily(), active ? FontWeight.BOLD : FontWeight.NORMAL, 13));
         if (!active) {
             hoverBg.setOpacity(0);
@@ -5288,7 +6563,8 @@ public class PlayerApp extends Application {
             case 2 -> createAccountSettingsPanel();
             case 3 -> createAppearanceSettingsPanel();
             case 4 -> createShortcutSettingsPanel();
-            case 5 -> createAboutSettingsPanel();
+            case 5 -> createToolboxSettingsPanel();
+            case 6 -> createAboutSettingsPanel();
             default -> createPlaceholder("未知分类");
         };
     }
@@ -5666,6 +6942,18 @@ public class PlayerApp extends Application {
             System.out.println("[settings] 3D 上下高斯模糊 → " + v);
         });
 
+        // 3D 歌词配色方案：颜色定义在 resources/lyric3d_colors.json，切换即时生效
+        ComboBox<String> d3ColorCombo = createComboBox(D3_COLOR_PRESETS.keySet().toArray(new String[0]));
+        d3ColorCombo.setValue(D3_COLOR_PRESETS.containsKey(d3ColorScheme) ? d3ColorScheme : D3_COLOR_DEFAULT);
+        d3ColorCombo.setOnAction(e -> {
+            String v = d3ColorCombo.getValue();
+            if (v == null || !D3_COLOR_PRESETS.containsKey(v)) return;
+            d3ColorScheme = v;
+            applyD3ColorScheme();
+            saveSettings();
+            System.out.println("[settings] 3D 配色 → " + v);
+        });
+
         content.getChildren().addAll(
                 createSettingsCard("显示",
                         createSettingRow("播放页显示", "设置播放页右侧区域显示歌词或播放列表", displayCombo)
@@ -5682,6 +6970,7 @@ public class PlayerApp extends Application {
                 createSettingsCard("3D 歌词",
                         createSettingRow("桌面歌词悬浮窗", "开启后在桌面显示独立的 3D 歌词悬浮窗，随播放进度滚动，且可穿透鼠标点击", rendererBox),
                         createSettingRow("显示屏幕", "多屏时选择 3D 歌词悬浮窗显示在哪块屏幕", screenCombo),
+                        createSettingRow("配色方案", "3D 歌词当前行颜色（随背景明暗平滑过渡）与光晕色，颜色定义在 lyric3d_colors.json", d3ColorCombo),
                         createSettingRow("水平位置", "拖动滑块调整歌词的水平位置", anchorRow),
                         createSettingRow("倾角自适应", "开启后倾角与位置偏移由歌词的水平位置决定：靠左/靠右为完整 3D 弧面，移到中间平滑变为无旋转、无位置偏移；手动「透视倾角」调节将被禁用", autoFlipBox),
                         createSettingRow("透视倾角", "3D 纵深效果的旋转角度（单位：度）", rotateZBox),
@@ -6695,7 +7984,21 @@ public class PlayerApp extends Application {
         StringBuilder sb = new StringBuilder();
         for (int i = valStart; i < json.length(); i++) {
             char c = json.charAt(i);
-            if (c == '\\' && i + 1 < json.length()) { sb.append(json.charAt(++i)); continue; }
+            if (c == '\\' && i + 1 < json.length()) {
+                char n = json.charAt(i + 1);
+                // 标准 JSON 的 Unicode 转义（反斜杠 + u + 4 位十六进制）直接还原成字符。
+                // 否则接口标题里的 u003c 转义会被吞成 "u003c"，搜索高亮标签就露出代码。
+                if ((n == 'u' || n == 'U') && i + 5 < json.length()) {
+                    try {
+                        sb.append((char) Integer.parseInt(json.substring(i + 2, i + 6), 16));
+                        i += 5;
+                        continue;
+                    } catch (NumberFormatException ignored) {}
+                }
+                sb.append(n);
+                i++;
+                continue;
+            }
             if (c == '"') return sb.toString();
             sb.append(c);
         }
@@ -7325,7 +8628,15 @@ public class PlayerApp extends Application {
         return n.endsWith(".ttf") || n.endsWith(".otf") || n.endsWith(".ttc");
     }
 
+    /** 把当前配色方案写入 3D 渲染器（暗/亮背景高亮色 + 光晕色） */
+    private void applyD3ColorScheme() {
+        String[] colors = D3_COLOR_PRESETS.get(d3ColorScheme);
+        if (colors == null) colors = D3_COLOR_PRESETS.get(D3_COLOR_DEFAULT);
+        if (colors != null) LyricRendererFX.setColorScheme(colors[0], colors[1], colors[2]);
+    }
+
     private void applyD3(LyricRendererFX.LyricConfig cfg) {
+        applyD3ColorScheme();                    // 配色方案同步到渲染器（开窗前也生效）
         cfg.fontFamilyCN = lyricFontCN;          // 3D 歌词同样分中英文纹理
         cfg.fontFamily = lyricFontEN;
         cfg.rotateZ = d3RotateZ;
@@ -7385,7 +8696,7 @@ public class PlayerApp extends Application {
         if (avatarImg != null) { avatarImg.setImage(null); avatarImg.setVisible(false); }
         if (avatarPlaceholder != null) {
             avatarPlaceholder.setText("U");
-            avatarPlaceholder.setStyle("-fx-background-color:#42A5F5;-fx-background-radius:50%;"
+            avatarPlaceholder.setStyle("-fx-background-color:" + theme("avatarOffline") + ";-fx-background-radius:50%;"
                     + "-fx-text-fill:white;-fx-font-size:16px;-fx-font-weight:bold;");
             avatarPlaceholder.setVisible(true);
         }
@@ -7398,7 +8709,7 @@ public class PlayerApp extends Application {
         if (accountStatusLabel == null) return;
         boolean loggedIn = biliCookie != null && !biliCookie.isBlank();
         accountStatusLabel.setText(loggedIn ? "已登录" : "未登录");
-        accountStatusLabel.setStyle("-fx-text-fill:" + (loggedIn ? "#2E7D32" : C_SUB)
+        accountStatusLabel.setStyle("-fx-text-fill:" + (loggedIn ? theme("loginSuccess") : C_SUB)
                 + ";-fx-font-size:13px;-fx-font-weight:" + (loggedIn ? "bold" : "normal") + ";");
     }
 
@@ -7428,7 +8739,7 @@ public class PlayerApp extends Application {
         btns.setAlignment(Pos.CENTER_RIGHT);
 
         VBox box = new VBox(10, tip, area, btns);
-        box.setStyle("-fx-background-color:white;");
+        box.setStyle("-fx-background-color:" + C_PANEL + ";");
         box.setPadding(new Insets(16, 18, 16, 18));
 
         Stage dlg = new Stage();
@@ -7536,8 +8847,8 @@ public class PlayerApp extends Application {
         titleBar.setBackground(new Background(
                 java.util.List.of(new BackgroundFill(
                         new LinearGradient(0, 0, 0, 1, true, CycleMethod.NO_CYCLE,
-                                new Stop(0.0, Color.web(C_PRIMARY_LIGHT, top)),
-                                new Stop(1.0, Color.web(C_PRIMARY, bottom))),
+                                new Stop(0.0, Color.web(themeOr("navBarTop", "primaryLight"), top)),
+                                new Stop(1.0, Color.web(themeOr("navBarBottom", "primary"), bottom))),
                         CornerRadii.EMPTY, Insets.EMPTY)),
                 java.util.List.of(new BackgroundImage(frostNoise(frostGrain),
                         BackgroundRepeat.REPEAT, BackgroundRepeat.REPEAT,
@@ -7561,12 +8872,89 @@ public class PlayerApp extends Application {
         if (leftCoverClip != null) { leftCoverClip.setArcWidth(v * 2); leftCoverClip.setArcHeight(v * 2); }
         if (leftCoverFrame != null) {
             leftCoverFrame.setStyle(
-                    "-fx-background-color:#EAF3FE;"
-                            + "-fx-border-color:#BBDEFB;"
+                    "-fx-background-color:" + theme("coverBg") + ";"
+                            + "-fx-border-color:" + theme("coverBorder") + ";"
                             + "-fx-border-width:1.5;"
                             + "-fx-border-radius:" + v + "px;"
                             + "-fx-background-radius:" + v + "px;");
         }
+    }
+
+    /** 主题选择卡片：整块向下铺开所有主题，每行一个色块预览 + 名称 + 单选圆环按钮 */
+    private Node buildThemePickerCard() {
+        VBox rows = new VBox(2);
+        final javafx.scene.Node[][] radios = new javafx.scene.Node[ALL_THEMES.size()][1];
+        int i = 0;
+        for (String name : ALL_THEMES.keySet()) {
+            final String themeName = name;
+            final int idx = i;
+            Map<String, String> colors = ALL_THEMES.get(name);
+
+            // 色块预览：主色 + 次色 + 背景三小圆
+            HBox swatches = new HBox(4);
+            swatches.setAlignment(Pos.CENTER_LEFT);
+            for (String k : new String[]{"primary", "primaryLight", "rightBg"}) {
+                Circle sw = new Circle(6);
+                sw.setFill(themeColorOf(colors, k));
+                sw.setStroke(Color.web("#00000022"));
+                swatches.getChildren().add(sw);
+            }
+
+            Label nameLabel = new Label(name);
+            nameLabel.setStyle("-fx-text-fill:" + C_TEXT + ";-fx-font-size:13px;");
+            HBox.setHgrow(nameLabel, Priority.ALWAYS);
+
+            boolean selected = name.equals(currentThemeName);
+            javafx.scene.Node radio = createCustomCheckBox(selected, null);
+            // 改成单选：点击时只选中当前项，其余取消。用一个无副作用的包装拦截点击
+            radio.setOnMouseClicked(e -> {
+                if (name.equals(currentThemeName)) return;   // 已选中不重复切换
+                applyTheme(themeName);
+                // 刷新本卡片所有单选按钮状态
+                for (int j = 0; j < radios.length; j++) {
+                    if (radios[j][0] == null) continue;
+                    boolean on = (j == idx);
+                    setRadioVisual(radios[j][0], on);
+                }
+                // 重建设置面板以套用新主题色（当前卡片本身也要重绘）
+                refreshAppearancePanel();
+            });
+            radios[idx][0] = radio;
+
+            HBox row = new HBox(10);
+            row.setAlignment(Pos.CENTER_LEFT);
+            row.setPadding(new Insets(7, 0, 7, 0));
+            row.getChildren().addAll(swatches, nameLabel, radio);
+            rows.getChildren().add(row);
+            i++;
+        }
+        return createSettingsCard("主题风格", rows);
+    }
+
+    /** 从指定主题色表取色（不依赖全局 THEME，供主题预览用） */
+    private static Color themeColorOf(Map<String, String> colors, String key) {
+        String v = colors.get(key);
+        if (v == null) v = defaultThemeColors().get(key);
+        return v == null ? Color.GRAY : Color.web(v);
+    }
+
+    /** 直接设置圆环选择按钮的视觉（不走 createCustomCheckBox 自带的双击切换逻辑） */
+    private static void setRadioVisual(javafx.scene.Node radio, boolean on) {
+        if (!(radio instanceof StackPane sp) || sp.getChildren().size() < 2) return;
+        javafx.scene.shape.Circle outer = (javafx.scene.shape.Circle) sp.getChildren().get(0);
+        javafx.scene.shape.Circle inner = (javafx.scene.shape.Circle) sp.getChildren().get(1);
+        inner.setOpacity(on ? 1 : 0);
+        inner.setScaleX(on ? 1 : 0.3);
+        inner.setScaleY(on ? 1 : 0.3);
+        outer.setStroke(on ? themeColor("primary") : themeColor("checkboxRing"));
+    }
+
+    /** 重建外观设置面板（切主题后让面板内所有 setStyle 颜色跟着换） */
+    private void refreshAppearancePanel() {
+        if (settingsContentArea == null) return;
+        Node fresh = createAppearanceSettingsPanel();
+        settingsContentArea.getChildren().setAll(fresh);
+        playSettingsPanelIn(fresh, 0);
     }
 
     private ScrollPane createAppearanceSettingsPanel() {
@@ -7661,6 +9049,7 @@ public class PlayerApp extends Application {
         blueBlurRef[0] = getSliderFromStyledBox(blueBlurBox);
 
         content.getChildren().addAll(
+                buildThemePickerCard(),
                 createSettingsCard("顶栏（磨砂玻璃）",
                         createSettingRow("顶栏不透明度", "设置顶栏不透明度，越低越通透、磨砂感越明显", opacityBar),
                         createSettingRow("磨砂强度", "顶栏磨砂颗粒强度，0 表示无效果，数值越大颗粒越明显（仅作用于顶栏）", grainBar)
@@ -7760,6 +9149,8 @@ public class PlayerApp extends Application {
         lyricHighlight = LYRIC_COLORS.get("蓝色");
         useLyricRendererFX = false;
         lyricAnchor = "左";
+        d3ColorScheme = D3_COLOR_DEFAULT;
+        applyD3ColorScheme();
         d3AnchorX = LyricRendererFX.ANCHOR_LEFT;
         d3AutoFlipRotate = true;
         d3RotateZ = 30; d3MinScale = 0.7; d3MaxScaleBoost = 2.0; d3AffectRows = 8.0;
@@ -7788,6 +9179,7 @@ public class PlayerApp extends Application {
         bgBlueBlur = 14;
         whiteBgOpacity = 100;
         cardBlurEnabled = true;
+        if (!"默认浅蓝".equals(currentThemeName)) applyTheme("默认浅蓝");
         applyWindowOpacity(windowOpacity);
         applyWindowCornerRadius(windowCornerRadius);
         applyCoverCornerRadius(coverCornerRadius);
@@ -7912,7 +9304,7 @@ public class PlayerApp extends Application {
         card.setStyle(
                 "-fx-background-color:-card-bg;"
                 + "-fx-background-radius:10;"
-                + "-fx-border-color:#D6E6F7;"
+                + "-fx-border-color:" + theme("cardBorder") + ";"
                 + "-fx-border-width:1;"
                 + "-fx-border-radius:10;"
                 + "-fx-padding:16 20;"
@@ -7958,7 +9350,7 @@ public class PlayerApp extends Application {
     private Node createCustomCheckBox(boolean selected, Consumer<Boolean> onChange) {
         Circle outerRing = new Circle(7);
         outerRing.setFill(Color.WHITE);
-        outerRing.setStroke(Color.web("#D1D5DB"));
+        outerRing.setStroke(themeColor("checkboxRing"));
         outerRing.setStrokeWidth(1.5);
 
         Circle innerDot = new Circle(4);
@@ -7972,9 +9364,9 @@ public class PlayerApp extends Application {
         check.setCursor(Cursor.HAND);
 
         boolean[] state = {selected};
-        check.setOnMouseClicked(e -> {
+        Runnable toggle = () -> {
             state[0] = !state[0];
-            Color targetRing = state[0] ? Color.web(C_PRIMARY) : Color.web("#D1D5DB");
+            Color targetRing = state[0] ? themeColor("primary") : themeColor("checkboxRing");
             Timeline t = new Timeline(
                     new KeyFrame(Duration.ZERO,
                             new KeyValue(innerDot.opacityProperty(), innerDot.getOpacity()),
@@ -7988,7 +9380,14 @@ public class PlayerApp extends Application {
                             new KeyValue(outerRing.strokeProperty(), targetRing, Interpolator.EASE_OUT)));
             t.play();
             if (onChange != null) onChange.accept(state[0]);
+        };
+        check.setOnMouseClicked(e -> {
+            toggle.run();
+            e.consume();   // 阻止冒泡：外层整行点击不会再切换一次
         });
+        // 供外层整行点击/读取状态使用
+        check.getProperties().put("toggle", toggle);
+        check.getProperties().put("checkedState", state);
 
         return check;
     }
@@ -7998,7 +9397,7 @@ public class PlayerApp extends Application {
         HBox row = new HBox();
         row.setAlignment(Pos.CENTER_LEFT);
         row.setPadding(new Insets(11, 0, 11, 0));
-        row.setStyle("-fx-border-color:transparent transparent #E3F0FE transparent;-fx-border-width:0 0 1 0;");
+        row.setStyle("-fx-border-color:transparent transparent " + theme("divider") + " transparent;-fx-border-width:0 0 1 0;");
 
         VBox labelBox = new VBox(2);
         HBox.setHgrow(labelBox, Priority.ALWAYS);
@@ -8129,6 +9528,535 @@ public class PlayerApp extends Application {
         return null;
     }
 
+    // ==================== 工具箱：选择并下载音乐 ====================
+
+    /** 下载目录（未选择时默认 用户目录/Music/PlainBMusicPlayer，真正开始下载时才创建目录） */
+    private File currentDownloadDir() {
+        if (downloadDir == null) {
+            downloadDir = new File(System.getProperty("user.home"), "Music/PlainBMusicPlayer");
+        }
+        return downloadDir;
+    }
+
+    /** 去掉 Windows 文件名非法字符，避免下载因路径非法失败 */
+    private static String sanitizeFileName(String name) {
+        if (name == null || name.isBlank()) return "未命名";
+        String s = name.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+        if (s.length() > 80) s = s.substring(0, 80).trim();
+        return s.isEmpty() ? "未命名" : s;
+    }
+
+    /** 用系统资源管理器打开目录（失败只打日志，不影响功能） */
+    private static void openInExplorer(File dir) {
+        try {
+            if (dir == null) return;
+            if (!dir.exists()) dir.mkdirs();
+            java.awt.Desktop.getDesktop().open(dir);
+        } catch (Exception e) {
+            System.err.println("[toolbox] 打开目录失败: " + e.getMessage());
+        }
+    }
+
+    /** 工具箱面板：勾选播放页当前收藏夹里的歌曲，批量下载 B 站音频到指定目录 */
+    private ScrollPane createToolboxSettingsPanel() {
+        VBox content = new VBox(14);
+        content.setPadding(new Insets(20, 24, 20, 24));
+
+        String plainBtnStyle = "-fx-background-color:" + C_BTN_BG + ";-fx-text-fill:" + C_PRIMARY
+                + ";-fx-background-radius:6;-fx-padding:6 14;";
+
+        // ---- 下载目录 ----
+        Label dirLabel = new Label(currentDownloadDir().getAbsolutePath());
+        dirLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        dirLabel.setMaxWidth(300);
+        Button pickDirBtn = new Button("选择目录");
+        pickDirBtn.setStyle(plainBtnStyle);
+        attachButtonFx(pickDirBtn);
+        pickDirBtn.setOnAction(e -> {
+            javafx.stage.DirectoryChooser dc = new javafx.stage.DirectoryChooser();
+            dc.setTitle("选择音乐下载目录");
+            File cur = currentDownloadDir();
+            if (cur.isDirectory()) dc.setInitialDirectory(cur);
+            File f = dc.showDialog(primaryStage);
+            if (f != null) {
+                downloadDir = f;
+                dirLabel.setText(f.getAbsolutePath());
+                saveSettings();     // 记住上次选择的目录
+            }
+        });
+        HBox dirBox = new HBox(10, dirLabel, pickDirBtn);
+        dirBox.setAlignment(Pos.CENTER_RIGHT);
+
+        // ---- 曲目列表（数据源 = 播放页右侧当前的收藏夹列表） ----
+        final List<FavVideo> items = new ArrayList<>();
+        final List<boolean[]> states = new ArrayList<>();
+        final List<Node> dots = new ArrayList<>();
+        VBox listBox = new VBox(2);
+        Label countLabel = new Label("");
+        countLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+
+        final Runnable[] refreshCount = new Runnable[1];
+        refreshCount[0] = () -> {
+            int n = 0;
+            for (boolean[] s : states) if (s[0]) n++;
+            countLabel.setText("已选 " + n + " / " + items.size() + " 首");
+        };
+
+        final Runnable[] fillList = new Runnable[1];
+        fillList[0] = () -> {
+            items.clear();
+            states.clear();
+            dots.clear();
+            listBox.getChildren().clear();
+            List<FavVideo> src = getCurrentPlaylist();
+            if (src != null) {
+                for (FavVideo v : src) {
+                    if (v == null || v.bvid == null) continue;
+                    final boolean[] sel = {false};
+                    Node dot = createCustomCheckBox(false, val -> {
+                        sel[0] = val;
+                        refreshCount[0].run();
+                    });
+                    Label title = new Label(resolveTitle(v.bvid, v.title));
+                    title.setStyle("-fx-text-fill:" + C_TEXT + ";-fx-font-size:13px;");
+                    title.setTextOverrun(OverrunStyle.ELLIPSIS);
+                    title.setMaxWidth(Double.MAX_VALUE);
+                    HBox.setHgrow(title, Priority.ALWAYS);
+                    String up = (v.upName == null || v.upName.isBlank()) ? "" : v.upName + "  ·  ";
+                    Label meta = new Label(up + v.durationStr());
+                    meta.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+                    HBox row = new HBox(10, dot, title, meta);
+                    row.setAlignment(Pos.CENTER_LEFT);
+                    row.setPadding(new Insets(6, 8, 6, 6));
+                    row.setStyle("-fx-background-radius:6;-fx-cursor:hand;");
+                    row.setOnMouseEntered(e -> row.setStyle("-fx-background-color:" + rgba(C_PRIMARY, 0.08)
+                            + ";-fx-background-radius:6;-fx-cursor:hand;"));
+                    row.setOnMouseExited(e -> row.setStyle("-fx-background-radius:6;-fx-cursor:hand;"));
+                    row.setOnMouseClicked(e -> {
+                        Object t = dot.getProperties().get("toggle");
+                        if (t instanceof Runnable r) r.run();
+                    });
+                    items.add(v);
+                    states.add(sel);
+                    dots.add(dot);
+                    listBox.getChildren().add(row);
+                }
+            }
+            if (items.isEmpty()) {
+                Label tip = new Label("当前没有可下载的曲目，请先在歌单页选择一个收藏夹");
+                tip.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:12px;");
+                tip.setPadding(new Insets(10, 6, 10, 6));
+                listBox.getChildren().add(tip);
+            }
+            refreshCount[0].run();
+        };
+
+        Button allBtn = new Button("全选");
+        Button invertBtn = new Button("反选");
+        Button noneBtn = new Button("全不选");
+        Button refreshBtn = new Button("刷新列表");
+        for (Button b : new Button[]{allBtn, invertBtn, noneBtn, refreshBtn}) {
+            b.setStyle(plainBtnStyle);
+            attachButtonFx(b);
+        }
+        // 复选框内部状态与视觉由 toggle 统一维护，这里逐个 flip 即可同步
+        allBtn.setOnAction(e -> {
+            for (int i = 0; i < states.size(); i++) {
+                if (states.get(i)[0]) continue;
+                Object t = dots.get(i).getProperties().get("toggle");
+                if (t instanceof Runnable r) r.run();
+            }
+        });
+        invertBtn.setOnAction(e -> {
+            for (Node dot : dots) {
+                Object t = dot.getProperties().get("toggle");
+                if (t instanceof Runnable r) r.run();
+            }
+        });
+        noneBtn.setOnAction(e -> {
+            for (int i = 0; i < states.size(); i++) {
+                if (!states.get(i)[0]) continue;
+                Object t = dots.get(i).getProperties().get("toggle");
+                if (t instanceof Runnable r) r.run();
+            }
+        });
+        refreshBtn.setOnAction(e -> fillList[0].run());
+
+        Region toolSp = new Region();
+        HBox.setHgrow(toolSp, Priority.ALWAYS);
+        HBox toolsBox = new HBox(8, allBtn, invertBtn, noneBtn, refreshBtn, toolSp, countLabel);
+        toolsBox.setAlignment(Pos.CENTER_LEFT);
+        // 上方「下载目录」行带 1px 分割线，工具条贴线太挤，上下各留一点空隙
+        toolsBox.setPadding(new Insets(10, 0, 6, 0));
+
+        ScrollPane listScroll = new ScrollPane(listBox);
+        listScroll.setFitToWidth(true);
+        listScroll.setPrefViewportHeight(240);
+        listScroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;");
+
+        // ---- 下载控制 ----
+        ProgressBar progress = new ProgressBar(0);
+        progress.setPrefWidth(220);
+        progress.setStyle("-fx-accent:" + C_PRIMARY + ";");
+        progress.setVisible(false);
+        progress.setManaged(false);
+
+        Label status = new Label("");
+        status.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        status.setWrapText(true);
+
+        Button startBtn = new Button("开始下载");
+        startBtn.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-text-fill:white;"
+                + "-fx-background-radius:6;-fx-padding:6 20;");
+        attachButtonFx(startBtn);
+        Button cancelBtn = new Button("取消");
+        cancelBtn.setStyle(plainBtnStyle);
+        attachButtonFx(cancelBtn);
+        cancelBtn.setVisible(false);
+        cancelBtn.setManaged(false);
+        cancelBtn.setOnAction(e -> {
+            downloadCancel = true;
+            status.setText("正在停止…");
+        });
+
+        startBtn.setOnAction(e -> {
+            if (downloading) return;
+            List<FavVideo> picked = new ArrayList<>();
+            for (int i = 0; i < items.size(); i++) if (states.get(i)[0]) picked.add(items.get(i));
+            if (picked.isEmpty()) {
+                status.setText("请先勾选要下载的歌曲");
+                return;
+            }
+            File dir = currentDownloadDir();
+            if (!dir.exists() && !dir.mkdirs()) {
+                status.setText("无法创建目录：" + dir.getAbsolutePath());
+                return;
+            }
+            downloading = true;
+            downloadCancel = false;
+            startBtn.setDisable(true);
+            cancelBtn.setVisible(true);
+            cancelBtn.setManaged(true);
+            progress.setVisible(true);
+            progress.setManaged(true);
+            progress.setProgress(0);
+            BiliAudioFetcher.setCookie(biliCookie);   // 未登录也能下载，但音质可能受限
+
+            new Thread(() -> {
+                int ok = 0, fail = 0, skip = 0;
+                for (int i = 0; i < picked.size(); i++) {
+                    if (downloadCancel) break;
+                    FavVideo v = picked.get(i);
+                    final int idx = i;
+                    String name = sanitizeFileName(resolveTitle(v.bvid, v.title));
+                    File out = new File(dir, name + ".m4a");
+                    javafx.application.Platform.runLater(() -> {
+                        progress.setProgress(idx / (double) picked.size());
+                        status.setText("正在下载 " + (idx + 1) + "/" + picked.size() + "：" + name);
+                    });
+                    if (out.exists() && out.length() > 0) {
+                        skip++;
+                        continue;
+                    }
+                    String saved = BiliAudioFetcher.fetchAndSave(v.bvid, out.getAbsolutePath());
+                    if (saved != null) ok++; else fail++;
+                }
+                final int fOk = ok, fFail = fail, fSkip = skip;
+                final boolean cancelled = downloadCancel;
+                javafx.application.Platform.runLater(() -> {
+                    downloading = false;
+                    startBtn.setDisable(false);
+                    cancelBtn.setVisible(false);
+                    cancelBtn.setManaged(false);
+                    progress.setProgress(1);
+                    status.setText((cancelled ? "已取消：" : "完成：")
+                            + "成功 " + fOk + " / 跳过 " + fSkip + " / 失败 " + fFail);
+                });
+            }, "music-download").start();
+        });
+
+        // 按钮和进度条单独一行，状态文字放第二行：完成提示带统计信息，
+        // 原来挤在同一行会把按钮顶到可视区外
+        HBox actionRow = new HBox(10, startBtn, cancelBtn, progress);
+        actionRow.setAlignment(Pos.CENTER_LEFT);
+        VBox downloadBox = new VBox(6, actionRow, status);
+        // 与上方曲目列表之间留白，避免按钮贴着列表底边
+        VBox.setMargin(downloadBox, new Insets(10, 0, 0, 0));
+
+        // ---------- 人声分离 ----------
+        Label sepFileLabel = new Label("未选择文件");
+        sepFileLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        sepFileLabel.setMaxWidth(220);
+        final File[] pickedAudio = {null};
+        Button pickAudioBtn = new Button("选择文件");
+        pickAudioBtn.setStyle(plainBtnStyle);
+        attachButtonFx(pickAudioBtn);
+        pickAudioBtn.setOnAction(e -> {
+            FileChooser fc = new FileChooser();
+            fc.setTitle("选择要分离的音频");
+            fc.getExtensionFilters().addAll(
+                    new FileChooser.ExtensionFilter("音频", "*.mp3", "*.wav", "*.flac", "*.m4a", "*.aac", "*.ogg"),
+                    new FileChooser.ExtensionFilter("全部文件", "*.*"));
+            File f = fc.showOpenDialog(primaryStage);
+            if (f != null) {
+                pickedAudio[0] = f;
+                sepFileLabel.setText(f.getName());
+            }
+        });
+        HBox sepFileBox = new HBox(10, sepFileLabel, pickAudioBtn);
+        sepFileBox.setAlignment(Pos.CENTER_RIGHT);
+
+        ComboBox<SeparationModel> modelBox = new ComboBox<>();
+        modelBox.getItems().addAll(SeparationModel.values());
+        modelBox.getSelectionModel().selectFirst();
+        modelBox.setPrefWidth(160);
+        // 与设置页其他下拉框保持同一套样式与动效
+        modelBox.getStyleClass().add("pcl-combo");
+        bindPopupFade(modelBox);
+        bindComboHoverScale(modelBox);
+        Button modelsDirBtn = new Button("模型目录");
+        modelsDirBtn.setStyle(plainBtnStyle);
+        attachButtonFx(modelsDirBtn);
+        modelsDirBtn.setOnAction(e -> openInExplorer(separationService.getModelsDirectory().toFile()));
+        Label modelStatus = new Label("");
+        modelStatus.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        modelStatus.setMaxWidth(190);
+        HBox sepModelBox = new HBox(10, modelStatus, modelBox, modelsDirBtn);
+        sepModelBox.setAlignment(Pos.CENTER_RIGHT);
+
+        // 模型状态由后台下载状态驱动：下载线程与面板解耦，关掉设置页也在下，再进来接着显示
+        sepModelStatusLabel = modelStatus;
+        sepPanelSelectedModel = modelBox.getValue();
+        modelStatus.setOnMouseClicked(e -> {
+            String t = modelStatus.getText();
+            if (t.startsWith("下载失败") || t.startsWith("点击下载")) startModelDownload(sepPanelSelectedModel);
+        });
+        // 可点击时悬停变主题色，移开恢复
+        modelStatus.setOnMouseEntered(e -> {
+            String t = modelStatus.getText();
+            if (t.startsWith("点击下载") || t.startsWith("下载失败")) {
+                modelStatus.setStyle("-fx-text-fill:" + C_PRIMARY + ";-fx-font-size:11px;");
+            }
+        });
+        modelStatus.setOnMouseExited(e -> refreshSepModelStatus(sepPanelSelectedModel));
+        modelBox.valueProperty().addListener((o, ov, nv) -> {
+            sepPanelSelectedModel = nv;
+            // 选中未下载的模型自动开始下载；初始进入页面时由下面的 refresh 只显示"点击下载"
+            if (nv != null && !separating && separationService.getModelFile(nv) == null) {
+                startModelDownload(nv);
+            }
+            refreshSepModelStatus(nv);
+        });
+        refreshSepModelStatus(modelBox.getValue());
+
+        // 分离输出目录：默认 音乐/分离结果，可改并记住
+        Label sepOutLabel = new Label(currentSeparationOutDir().getAbsolutePath());
+        sepOutLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        sepOutLabel.setMaxWidth(300);
+        Button sepOutBtn = new Button("选择目录");
+        sepOutBtn.setStyle(plainBtnStyle);
+        attachButtonFx(sepOutBtn);
+        sepOutBtn.setOnAction(e -> {
+            javafx.stage.DirectoryChooser dc = new javafx.stage.DirectoryChooser();
+            dc.setTitle("选择人声分离输出目录");
+            File cur = currentSeparationOutDir();
+            if (cur.isDirectory()) dc.setInitialDirectory(cur);
+            File f = dc.showDialog(primaryStage);
+            if (f != null) {
+                separationOutDir = f;
+                sepOutLabel.setText(f.getAbsolutePath());
+                saveSettings();
+            }
+        });
+        HBox sepOutBox = new HBox(10, sepOutLabel, sepOutBtn);
+        sepOutBox.setAlignment(Pos.CENTER_RIGHT);
+
+        // FFmpeg：优先用安装目录/bin 下自带的，缺失时可一键下载（约 100–200MB）
+        boolean ffReady = FfmpegUtil.isAvailable();
+        Label ffmpegLabel = new Label(ffReady ? "已就绪" : "未下载（约 100–200MB）");
+        ffmpegLabel.setStyle("-fx-text-fill:" + (ffReady ? C_SUB : C_PRIMARY) + ";-fx-font-size:11px;");
+        ffmpegLabel.setMaxWidth(220);
+        Button dlFfmpegBtn = new Button(ffReady ? "重新下载" : "下载");
+        dlFfmpegBtn.setStyle(plainBtnStyle);
+        attachButtonFx(dlFfmpegBtn);
+        dlFfmpegBtn.setOnAction(e -> {
+            dlFfmpegBtn.setDisable(true);
+            ffmpegLabel.setText("开始下载…");
+            new Thread(() -> {
+                try {
+                    FfmpegUtil.download(p -> javafx.application.Platform.runLater(
+                            () -> ffmpegLabel.setText("下载中 " + Math.round(p * 100) + "%")));
+                    javafx.application.Platform.runLater(() -> {
+                        ffmpegLabel.setText("已就绪");
+                        dlFfmpegBtn.setText("重新下载");
+                        dlFfmpegBtn.setDisable(false);
+                    });
+                } catch (Exception ex) {
+                    String msg = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+                    javafx.application.Platform.runLater(() -> {
+                        ffmpegLabel.setText("下载失败：" + msg);
+                        dlFfmpegBtn.setDisable(false);
+                    });
+                }
+            }, "ffmpeg-download").start();
+        });
+        HBox ffmpegBox = new HBox(10, ffmpegLabel, dlFfmpegBtn);
+        ffmpegBox.setAlignment(Pos.CENTER_RIGHT);
+
+        ProgressBar sepProgress = new ProgressBar(0);
+        sepProgress.setPrefWidth(180);
+        sepProgress.setStyle("-fx-accent:" + C_PRIMARY + ";");
+        sepProgress.setVisible(false);
+        sepProgress.setManaged(false);
+        Button sepStartBtn = new Button("开始分离");
+        sepStartBtn.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-text-fill:white;"
+                + "-fx-background-radius:6;-fx-padding:6 20;");
+        attachButtonFx(sepStartBtn);
+        Label sepStatus = new Label("");
+        sepStatus.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        sepStatus.setWrapText(true);
+        Button sepCancelBtn = new Button("取消");
+        sepCancelBtn.setStyle(plainBtnStyle);
+        attachButtonFx(sepCancelBtn);
+        sepCancelBtn.setVisible(false);
+        sepCancelBtn.setManaged(false);
+        sepCancelBtn.setOnAction(e -> {
+            separationService.cancel();
+            sepStatus.setText("正在停止…");
+        });
+
+        sepStartBtn.setOnAction(e -> {
+            if (separating) return;
+            if (pickedAudio[0] == null) {
+                sepStatus.setText("请先选择要分离的音频文件");
+                return;
+            }
+            SeparationModel model = modelBox.getValue();
+            if (model == null) {
+                sepStatus.setText("请选择分离模型");
+                return;
+            }
+            if (!FfmpegUtil.isAvailable()) {
+                sepStatus.setText("缺少 FFmpeg，请在上方「FFmpeg」一行点「下载」后再试");
+                return;
+            }
+            separating = true;
+            sepStartBtn.setDisable(true);
+            sepCancelBtn.setVisible(true);
+            sepCancelBtn.setManaged(true);
+            sepProgress.setVisible(true);
+            sepProgress.setManaged(true);
+            sepProgress.setProgress(0);
+            sepStatus.setText("正在分离，首次会加载模型，请稍候…");
+            final File in = pickedAudio[0];
+            final File outDir = currentSeparationOutDir();
+            new Thread(() -> {
+                try {
+                    VocalSeparationService.Result r = separationService.separate(in, model, outDir,
+                            p -> javafx.application.Platform.runLater(() -> sepProgress.setProgress(p)));
+                    javafx.application.Platform.runLater(() -> {
+                        sepProgress.setProgress(1);
+                        sepStatus.setText("完成：人声 " + r.vocals.getName()
+                                + " ，伴奏 " + r.instrumental.getName()
+                                + "（" + outDir.getAbsolutePath() + "）");
+                    });
+                } catch (InterruptedException ie) {
+                    javafx.application.Platform.runLater(() -> sepStatus.setText("已取消分离"));
+                } catch (Exception ex) {
+                    String msg = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+                    javafx.application.Platform.runLater(() -> sepStatus.setText("失败：" + msg));
+                } finally {
+                    javafx.application.Platform.runLater(() -> {
+                        separating = false;
+                        sepStartBtn.setDisable(false);
+                        sepCancelBtn.setVisible(false);
+                        sepCancelBtn.setManaged(false);
+                    });
+                }
+            }, "vocal-separate").start();
+        });
+
+        Button resultDirBtn = new Button("结果目录");
+        resultDirBtn.setStyle(plainBtnStyle);
+        attachButtonFx(resultDirBtn);
+        resultDirBtn.setOnAction(e -> openInExplorer(currentSeparationOutDir()));
+        HBox sepActionRow = new HBox(10, sepStartBtn, sepCancelBtn, sepProgress, resultDirBtn);
+        sepActionRow.setAlignment(Pos.CENTER_LEFT);
+        VBox sepBox = new VBox(6, sepActionRow, sepStatus);
+        VBox.setMargin(sepBox, new Insets(10, 0, 0, 0));
+
+        fillList[0].run();
+
+        content.getChildren().addAll(
+                createSettingsCard("音乐下载",
+                        createSettingRow("下载目录", "同名文件自动跳过", dirBox),
+                        toolsBox,
+                        listScroll,
+                        downloadBox),
+                createSettingsCard("人声分离",
+                        createSettingRow("音频文件", "支持 mp3 / wav / flac / m4a", sepFileBox),
+                        createSettingRow("输出目录", "人声与伴奏保存位置", sepOutBox),
+                        createSettingRow("FFmpeg", "音频转码工具，缺失时点右侧下载", ffmpegBox),
+                        createSettingRow("模型", "未下载的模型会自动下载", sepModelBox),
+                        sepBox));
+        return wrapSettingsScroll(content);
+    }
+
+    /** 人声分离输出目录（未选择时用默认 音乐/分离结果） */
+    private File currentSeparationOutDir() {
+        if (separationOutDir == null) separationOutDir = VocalSeparationService.defaultOutDir();
+        return separationOutDir;
+    }
+
+    /** 后台下载模型：线程独立于面板，关掉设置页后继续下，重新进入可恢复显示进度 */
+    private void startModelDownload(SeparationModel m) {
+        if (m == null) return;
+        if (separationService.getModelFile(m) != null) return;
+        if (!modelDownloading.add(m.fileName())) return;   // 已经在下了
+        modelDownloadError.remove(m.fileName());
+        modelDownloadProgress.put(m.fileName(), 0.0);
+        refreshSepModelStatus(m);
+        new Thread(() -> {
+            try {
+                separationService.ensureModel(m, p -> {
+                    modelDownloadProgress.put(m.fileName(), p);
+                    javafx.application.Platform.runLater(() -> refreshSepModelStatus(m));
+                });
+            } catch (Exception ex) {
+                String msg = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+                System.out.println("[separate] 模型下载失败：" + msg);
+                modelDownloadError.put(m.fileName(), msg);
+            } finally {
+                modelDownloading.remove(m.fileName());
+                javafx.application.Platform.runLater(() -> refreshSepModelStatus(m));
+            }
+        }, "model-download-" + m.fileName()).start();
+    }
+
+    /** 按后台下载状态刷新面板上的模型提示（面板已重建时只更新最新那个） */
+    private void refreshSepModelStatus(SeparationModel m) {
+        Label lbl = sepModelStatusLabel;
+        if (lbl == null || m == null || m != sepPanelSelectedModel) return;
+        if (separationService.getModelFile(m) != null) {
+            lbl.setText("已下载");
+            lbl.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+            lbl.setCursor(Cursor.DEFAULT);
+        } else if (modelDownloading.contains(m.fileName())) {
+            double p = modelDownloadProgress.getOrDefault(m.fileName(), 0.0);
+            lbl.setText("下载中 " + Math.round(p * 100) + "%");
+            lbl.setStyle("-fx-text-fill:" + C_PRIMARY + ";-fx-font-size:11px;");
+            lbl.setCursor(Cursor.DEFAULT);
+        } else if (modelDownloadError.containsKey(m.fileName())) {
+            lbl.setText("下载失败，点此重试");
+            lbl.setStyle("-fx-text-fill:" + C_PRIMARY + ";-fx-font-size:11px;");
+            lbl.setCursor(Cursor.HAND);
+        } else {
+            lbl.setText("点击下载");
+            lbl.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+            lbl.setCursor(Cursor.HAND);
+        }
+    }
+
     // ===== 辅助：包装滚动面板 =====
     private ScrollPane wrapSettingsScroll(VBox content) {
         // 背景透明：白底由底层 centerWhiteBg 提供（受白色底不透明度设置控制），
@@ -8139,7 +10067,6 @@ public class PlayerApp extends Application {
         scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
         scroll.setVbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
         scroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;");
-        setupScrollbarGradient(scroll);
         attachSmoothVerticalScroll(scroll);   // 设置页滚动也走平滑动画
         return scroll;
     }
@@ -8160,7 +10087,7 @@ public class PlayerApp extends Application {
             Node trackNode = slider.lookup(".track");
             if (trackNode instanceof Region track) {
                 track.setStyle(
-                        "-fx-background-color: linear-gradient(to right, #90CAF9 " + pct + "%, #E3F0FE " + pct + "%);"
+                        "-fx-background-color: linear-gradient(to right, " + theme("sliderTrackActive") + " " + pct + "%, " + theme("divider") + " " + pct + "%);"
                                 + "-fx-background-radius: 3px;"
                                 + "-fx-pref-height: 6px;"
                 );
@@ -8304,7 +10231,7 @@ public class PlayerApp extends Application {
             toggle = new ToggleButton(); toggle.setSelected(active); toggle.setVisible(false); toggle.setManaged(false);
             text = new Label(label);
             text.setStyle("-fx-font-size:13px;-fx-font-weight:" + (active ? "bold" : "normal") + ";");
-            text.setTextFill(active ? NAV_TEXT_ACTIVE : Color.web("#E3F0FE"));
+            text.setTextFill(active ? NAV_TEXT_ACTIVE : NAV_TEXT_INACTIVE);
             if (active) bgColor.set(NAV_BG_ACTIVE);
             getChildren().addAll(text, toggle);
             setOnMousePressed(e -> e.consume());
@@ -8317,8 +10244,17 @@ public class PlayerApp extends Application {
 
         ToggleButton getToggle() { return toggle; }
 
+        /** 主题切换后按当前选中状态重新套用配色（否则要手动点一下才更新） */
+        void refreshTheme() {
+            boolean active = toggle.isSelected();
+            text.setFont(Font.font(Font.getDefault().getFamily(),
+                    active ? FontWeight.BOLD : FontWeight.NORMAL, 13));
+            text.setTextFill(active ? NAV_TEXT_ACTIVE : NAV_TEXT_INACTIVE);
+            bgColor.set(active ? NAV_BG_ACTIVE : NAV_BG_TRANSPARENT);
+        }
+
         private void animateTo(boolean active) {
-            Color tBg = active ? NAV_BG_ACTIVE : NAV_BG_TRANSPARENT, tFg = active ? NAV_TEXT_ACTIVE : Color.web("#E3F0FE");
+            Color tBg = active ? NAV_BG_ACTIVE : NAV_BG_TRANSPARENT, tFg = active ? NAV_TEXT_ACTIVE : NAV_TEXT_INACTIVE;
             text.setFont(Font.font(Font.getDefault().getFamily(), active ? FontWeight.BOLD : FontWeight.NORMAL, 13));
             if (anim != null) anim.stop();
             Color sBg = bgColor.get(), sFg = (Color) text.getTextFill();
@@ -8389,6 +10325,10 @@ public class PlayerApp extends Application {
             }
             lastPlayedBvid = prop.getProperty("lastPlayedBvid", null);
             if (lastPlayedBvid != null && lastPlayedBvid.isBlank()) lastPlayedBvid = null;
+            String dlDir = prop.getProperty("downloadDir", null);
+            if (dlDir != null && !dlDir.isBlank()) downloadDir = new File(dlDir);
+            String sepOutDir = prop.getProperty("separationOutDir", null);
+            if (sepOutDir != null && !sepOutDir.isBlank()) separationOutDir = new File(sepOutDir);
             try { lastFolderId = Long.parseLong(prop.getProperty("lastFolderId", "0")); }
             catch (NumberFormatException ignore) { lastFolderId = 0; }
             lastFolderTitle = prop.getProperty("lastFolderTitle", null);
@@ -8417,6 +10357,18 @@ public class PlayerApp extends Application {
             String colorLabel = prop.getProperty("lyricHighlight", "蓝色");
             if (LYRIC_COLORS.containsKey(colorLabel)) lyricHighlight = LYRIC_COLORS.get(colorLabel);
             useLyricRendererFX = Boolean.parseBoolean(prop.getProperty("useLyricRendererFX", "false"));
+            // 应用主题：启动时只切色表+常量（此时 UI 尚未构建，构建时自然用新色），不重建界面
+            String themeName = prop.getProperty("appTheme", "默认浅蓝");
+            if (ALL_THEMES.containsKey(themeName) && !themeName.equals(currentThemeName)) {
+                appTheme = themeName;
+                currentThemeName = themeName;
+                THEME = ALL_THEMES.get(themeName);
+                applyThemeColors();
+            }
+            // 3D 配色方案：读回并校验在 JSON 配色表内，否则回退默认
+            String scheme = prop.getProperty("d3ColorScheme", D3_COLOR_DEFAULT);
+            d3ColorScheme = D3_COLOR_PRESETS.containsKey(scheme) ? scheme : D3_COLOR_DEFAULT;
+            applyD3ColorScheme();   // 启动时把持久化的配色同步到 3D 渲染器
             try { d3ScreenIndex = Integer.parseInt(prop.getProperty("d3ScreenIndex", "0")); }
             catch (NumberFormatException ignore) { d3ScreenIndex = 0; }
             lyricAnchor = prop.getProperty("lyricAnchor", "左");
@@ -8503,6 +10455,9 @@ public class PlayerApp extends Application {
             prop.setProperty("defaultVolume", String.valueOf(defaultVolume));
             prop.setProperty("highAudioQuality", String.valueOf(highAudioQuality));
             prop.setProperty("playPageDisplay", playPageDisplay);
+            // 工具箱里选过的下载目录 / 分离输出目录，下次进来要沿用
+            if (downloadDir != null) prop.setProperty("downloadDir", downloadDir.getAbsolutePath());
+            if (separationOutDir != null) prop.setProperty("separationOutDir", separationOutDir.getAbsolutePath());
             if (lastPlayedBvid != null) prop.setProperty("lastPlayedBvid", lastPlayedBvid);
             prop.setProperty("lastFolderId", String.valueOf(lastFolderId));
             if (lastFolderTitle != null) prop.setProperty("lastFolderTitle", lastFolderTitle);
@@ -8520,6 +10475,8 @@ public class PlayerApp extends Application {
             prop.setProperty("useLyricRendererFX", String.valueOf(useLyricRendererFX));
             prop.setProperty("d3ScreenIndex", String.valueOf(d3ScreenIndex));
             prop.setProperty("lyricAnchor", lyricAnchor);
+            prop.setProperty("appTheme", appTheme);
+            prop.setProperty("d3ColorScheme", d3ColorScheme);
             prop.setProperty("d3AnchorX", fmtDouble(d3AnchorX));
             prop.setProperty("d3AutoFlipRotate", String.valueOf(d3AutoFlipRotate));
             prop.setProperty("d3RotateZ", fmtDouble(d3RotateZ));
@@ -8731,17 +10688,17 @@ public class PlayerApp extends Application {
         trayMenuStage.initStyle(javafx.stage.StageStyle.UNDECORATED);
         trayMenuStage.setAlwaysOnTop(true);
         javafx.scene.layout.VBox box = new javafx.scene.layout.VBox();
-        box.setStyle("-fx-background-color:white;-fx-border-color:#C9CED6;-fx-border-width:1;-fx-padding:1;");
+        box.setStyle("-fx-background-color:" + theme("panel") + ";-fx-border-color:" + theme("trayBorder") + ";-fx-border-width:1;-fx-padding:1;");
         javafx.scene.control.Button showBtn = new javafx.scene.control.Button("显示主窗口");
         javafx.scene.control.Button exitBtn = new javafx.scene.control.Button("退出");
         for (javafx.scene.control.Button b : new javafx.scene.control.Button[]{showBtn, exitBtn}) {
             b.setPrefWidth(92);
             b.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
-            b.setStyle("-fx-background-color:white;-fx-text-fill:#444;"
+            b.setStyle("-fx-background-color:" + theme("panel") + ";-fx-text-fill:" + theme("trayText") + ";"
                     + "-fx-font-size:11px;-fx-padding:4 6;-fx-cursor:hand;");
-            b.setOnMouseEntered(e -> b.setStyle("-fx-background-color:#E9EBEF;-fx-text-fill:#222;"
+            b.setOnMouseEntered(e -> b.setStyle("-fx-background-color:" + theme("trayHoverBg") + ";-fx-text-fill:" + theme("trayHoverText") + ";"
                     + "-fx-font-size:11px;-fx-padding:4 6;-fx-cursor:hand;"));
-            b.setOnMouseExited(e -> b.setStyle("-fx-background-color:white;-fx-text-fill:#444;"
+            b.setOnMouseExited(e -> b.setStyle("-fx-background-color:" + theme("panel") + ";-fx-text-fill:" + theme("trayText") + ";"
                     + "-fx-font-size:11px;-fx-padding:4 6;-fx-cursor:hand;"));
         }
         showBtn.setOnAction(e -> {
@@ -8791,7 +10748,7 @@ public class PlayerApp extends Application {
         java.awt.Graphics2D g = img.createGraphics();
         g.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING,
                 java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
-        g.setColor(new java.awt.Color(0x1976D2));
+        g.setColor(new java.awt.Color(Integer.parseInt(theme("primary").substring(1), 16)));
         g.fillOval(1, 1, s - 2, s - 2);
         g.setColor(java.awt.Color.WHITE);
         g.setFont(new java.awt.Font("SansSerif", java.awt.Font.BOLD, 12));

@@ -13,15 +13,13 @@
 .scroll-pane .scroll-bar:horizontal .track {
     -fx-background-color: transparent;
 }
-/* 滑块更粗、圆角更明显 */
+/* 滑块更粗、圆角更明显。悬停不做任何变化（不改色也不改尺寸）：
+   曾用 hover 变深蓝，视觉上滑块会“变细变蓝”，已去掉；主题色由动态样式表覆盖。 */
 .scroll-pane .scroll-bar:vertical .thumb,
 .scroll-pane .scroll-bar:horizontal .thumb {
     -fx-background-color: #BBDEFB;
+    -fx-background-insets: 0;
     -fx-background-radius: 7px;
-}
-.scroll-pane .scroll-bar:vertical .thumb:hover,
-.scroll-pane .scroll-bar:horizontal .thumb:hover {
-    -fx-background-color: #90CAF9;
 }
 /* 上下/左右箭头占位清零，避免占用空间 */
 .scroll-pane .scroll-bar:vertical .increment-button,

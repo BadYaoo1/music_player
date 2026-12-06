@@ -244,10 +244,11 @@
 .scroll-bar:horizontal .thumb,
 .scroll-bar:vertical .thumb {
     -fx-background-color: #C3D4EC;
+    -fx-background-insets: 0;
     -fx-background-radius: 6;
     -fx-border-color: transparent;
 }
-.scroll-bar .thumb:hover { -fx-background-color: #9DBCE4; }
+/* 不再给 hover 单独配色：悬停变色会被看成“变细变蓝”的 bug */
 .scroll-bar .increment-button,
 .scroll-bar .decrement-button {
     -fx-background-color: transparent;

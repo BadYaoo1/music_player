@@ -354,17 +354,9 @@ public class BiliAudioPlayer {
     private boolean isFfmpegAvailable() {
         if (ffmpegChecked) return ffmpegAvailable;
         ffmpegChecked = true;
-        try {
-            Process p = new ProcessBuilder("ffmpeg", "-version").start();
-            // 加超时：ffmpeg 卡住时不能让播放线程无限阻塞
-            if (p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
-                ffmpegAvailable = (p.exitValue() == 0);
-            } else {
-                p.destroyForcibly();
-                ffmpegAvailable = false;
-            }
-        } catch (Exception e) { ffmpegAvailable = false; }
-        System.out.println("[audio] ffmpeg " + (ffmpegAvailable ? "可用" : "未安装，将直接播放 m4s"));
+        // 统一走 FfmpegUtil：优先安装目录/bin 里自带的 ffmpeg，其次系统 PATH
+        ffmpegAvailable = FfmpegUtil.isAvailable();
+        System.out.println("[audio] ffmpeg " + (ffmpegAvailable ? "可用" : "未找到，将直接播放 m4s"));
         return ffmpegAvailable;
     }
 
@@ -372,12 +364,14 @@ public class BiliAudioPlayer {
         File m4s = downloadToTemp(mediaUrl);
         if (m4s == null) return null;
         if (!isFfmpegAvailable()) return m4s;
+        String ffcmd = FfmpegUtil.command();
+        if (ffcmd == null) return m4s;
         try {
             File out = Files.createTempFile("pcl-bili-audio-", ".mp3").toFile();
             out.deleteOnExit();
             // 转码码率跟随音质档位：原先固定 128k，会把高音质(192K)也压成 128K
             String bitrate = highQuality ? "192k" : "128k";
-            ProcessBuilder pb = new ProcessBuilder("ffmpeg", "-y", "-i", m4s.getAbsolutePath(),
+            ProcessBuilder pb = new ProcessBuilder(ffcmd, "-y", "-i", m4s.getAbsolutePath(),
                     "-vn", "-acodec", "libmp3lame", "-ar", "44100", "-b:a", bitrate, out.getAbsolutePath());
             pb.redirectErrorStream(true);
             Process p = pb.start();

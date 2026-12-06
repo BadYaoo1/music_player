@@ -293,6 +293,16 @@ public class LyricView extends Pane {
      * 仅当没有缓存或 forceRefetch=true 时才重新拉取网络。
      */
     public void loadLyric(String input, java.util.List<String> sourceOrder, boolean forceRefetch) {
+        loadLyric(input, sourceOrder, forceRefetch, null);
+    }
+
+    /**
+     * 加载歌词，并允许在联网搜索都没结果时退回「视频自带字幕」（B 站 AI 字幕 / CC 字幕）。
+     * subtitleSupplier 只在前面的平台来源都没搜到时才在后台线程调用；命中后与平台歌词写同一个
+     * 歌词文件，之后切歌/重启都直接走缓存。
+     */
+    public void loadLyric(String input, java.util.List<String> sourceOrder, boolean forceRefetch,
+                          java.util.function.Supplier<List<LyricLine>> subtitleSupplier) {
         if (input == null || input.trim().isEmpty()) return;
         final String key = input.trim();
         final java.util.List<String> order = sourceOrder;
@@ -336,8 +346,16 @@ public class LyricView extends Pane {
         new Thread(() -> {
             List<LyricLine> parsed = null;
             try {
+                // 先按来源顺序搜平台歌词；三平台都没搜到才退回视频自带字幕（与视频时间轴一致）
                 int rows = BiliUidLyricService.fetchAndSave(key, path.toString(), order);
                 if (rows > 0) parsed = parseLyricFile(path);
+                if ((parsed == null || parsed.isEmpty()) && subtitleSupplier != null) {
+                    List<LyricLine> sub = subtitleSupplier.get();
+                    if (sub != null && !sub.isEmpty()) {
+                        writeLyricFile(path, sub);
+                        parsed = sub;
+                    }
+                }
             } catch (Exception e) {
                 System.out.println("[lyric] 拉取歌词失败: " + e.getMessage());
             }

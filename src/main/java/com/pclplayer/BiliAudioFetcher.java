@@ -216,18 +216,13 @@ public class BiliAudioFetcher {
             String cid = getCid(bvid);
             String audioUrl = getAudioUrl(bvid, cid);
 
-            HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(audioUrl))
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                    .header("Referer", REFERER)
-                    .header("Cookie", cookie)
-                    .build();
-            HttpResponse<InputStream> resp = client.send(req, HttpResponse.BodyHandlers.ofInputStream());
-
-            try (InputStream in = resp.body();
-                 var out = Files.newOutputStream(Paths.get(outPath))) {
-                in.transferTo(out);
-            }
+            // 交给多线程分片下载器：B站 CDN 支持 Range，多连接更快，断点续传由 .part.meta 负责。
+            // 连接数取 4：B站对同一 URL 的并发请求较敏感，开太多反而容易被限。
+            java.util.Map<String, String> headers = new java.util.HashMap<>();
+            headers.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+            headers.put("Referer", REFERER);
+            if (cookie != null && !cookie.isEmpty()) headers.put("Cookie", cookie);
+            MultiThreadDownloader.downloadWithThreads(Paths.get(outPath).toFile(), headers, null, 4, null, audioUrl);
             return outPath;
         } catch (Exception e) {
             System.out.println("⚠ BiliAudioFetcher: " + e.getMessage());

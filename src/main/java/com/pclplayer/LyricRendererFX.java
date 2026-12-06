@@ -516,6 +516,9 @@ public class LyricRendererFX extends Application {
                 c.getOpacity());
     }
     static double bgLumEma = 128;        // 背景亮度指数移动平均（平滑采样抖动，避免闪烁）
+    // 当前行高亮色随背景明暗平滑过渡：暗背景 → 亮背景（默认 #00DCFF → #007DAF，可由外部改配色）
+    static Color highlightDarkBg = Color.rgb(0, 220, 255);
+    static Color highlightBrightBg = Color.rgb(0, 125, 175);
     static double currentTime = 0;
     static double totalEnd = 3.0;
     /** true = 内部自动累加时间（独立预览/演示）；false = 由外部 setProgress 驱动（播放器同步） */
@@ -725,8 +728,16 @@ public class LyricRendererFX extends Application {
                 node.glow.setImage(baseGlowImg);
                 node.glow.setScaleX(gw / (double) GLOW_BASE_W);
                 node.glow.setScaleY(gh / (double) GLOW_BASE_H);
-                node.glow.setLayoutX(rotCenterX - gw / 2);
-                node.glow.setLayoutY(rotCenterY - gh / 2);
+                // 文字的 scale/rotate 围绕本地原点(0,0)而非中心：layout 是缩放前的值，
+                // 缩放后真实视觉中心会偏移 textW/2*(finalScale-1)（当前行 finalScale≈1.45，长句可偏上百像素）。
+                // 光晕必须对齐这个真实中心，否则看起来"错位"。
+                double aRad = Math.toRadians(angle);
+                double ca = Math.cos(aRad), sa = Math.sin(aRad);
+                double hw = textW * finalScale / 2.0, hh = textH * finalScale / 2.0;
+                double textRealCX = node.text.getLayoutX() + (hw * ca - hh * sa);
+                double textRealCY = node.text.getLayoutY() + (hw * sa + hh * ca);
+                node.glow.setLayoutX(textRealCX - gw / 2);
+                node.glow.setLayoutY(textRealCY - gh / 2);
                 node.glow.setOpacity(1.0);
                 node.glow.setVisible(true);
             } else {
@@ -1129,7 +1140,7 @@ public class LyricRendererFX extends Application {
             if (stage != null) { stage.toFront(); return; }
             Stage s = new Stage();
             openWindow(s);
-            startBgSampler();   // 启动背景亮度采样，驱动自动反色描边
+            startBgSampler();   // 启动背景亮度采样，驱动高亮色自适应 + 自动反色描边
             if (initialLines != null && !initialLines.isEmpty()) setLyrics(initialLines);
         });
     }
@@ -1201,7 +1212,7 @@ public class LyricRendererFX extends Application {
         enterAnim.start();
     }
 
-    /** 启动背景亮度采样（自动反色描边用）；窗口关闭时由 closePreviewNow 停止 */
+    /** 启动背景亮度采样（当前行高亮色自适应 + 自动反色描边用）；窗口关闭时由 closePreviewNow 停止 */
     private static void startBgSampler() {
         if (bgSampler != null) return;
         bgSampler = new Timeline(new javafx.animation.KeyFrame(
@@ -1216,57 +1227,69 @@ public class LyricRendererFX extends Application {
     }
 
     /**
-     * 估算歌词窗口背后“大概的背景”明暗，用于自动反色描边。
-     * 不再只取屏幕中心一点，而是在歌词播放的范围内<b>随机摆放</b>一个采样块，
-     * 块内再<b>随机抽取多点</b>求平均亮度——更能反映歌词实际所在的背景。
-     * 暗背景→白色描边、亮背景→黑色描边。开销极低（每 700ms 一次、块约 1/4 屏、块内 24 点），
-     * 不影响歌词渲染帧率。仅 strokeAuto 开启时更新描边色。
+     * 定点采样：采样块固定在歌词当前行正后方（水平 anchorX、垂直居中），块内按固定网格取点，
+     * 每次采样位置完全一致——颜色不会因随机块位置而跳变。
+     * 高亮色与描边共用这一次采样结果：当前行高亮色随背景明暗平滑过渡（暗 #00DCFF → 亮 #007DAF），
+     * 描边自动反色（仅 strokeAuto 开启时更新描边色）。开销极低（每 700ms 一次、小采样块），不影响帧率。
      */
     private static void sampleBackground() {
-        if (!config.strokeAuto || stage == null) return;
+        if (stage == null) return;   // 描边开关只决定描边色是否更新；高亮色自适应始终需要采样
         try {
             if (samplerRobot == null) samplerRobot = new java.awt.Robot();
             int sw = (int) stage.getWidth(), sh = (int) stage.getHeight();
-            // 采样块大小约 1/4 屏（足够代表背景，又比截全屏省）
-            int areaW = Math.max(120, sw / 4), areaH = Math.max(68, sh / 4);
-            // 歌词播放范围：横向偏右（歌词从左侧滚到右侧、锚点偏右），纵向铺满视口；
-            // 在此范围内随机摆放采样块，避免固定中心造成误判
-            int minX = (int) (stage.getX() + sw * 0.12);
-            int maxX = (int) (stage.getX() + sw * 0.92) - areaW;
-            int minY = (int) (stage.getY() + sh * 0.12);
-            int maxY = (int) (stage.getY() + sh * 0.88) - areaH;
-            if (maxX < minX) maxX = minX;
-            if (maxY < minY) maxY = minY;
-            int ax = minX + bgRand.nextInt(maxX - minX + 1);
-            int ay = minY + bgRand.nextInt(maxY - minY + 1);
+            // 定点采样块：中心 = 歌词当前行正后方（水平按 anchorX、垂直居中），大小约窗口 1/6。
+            // 位置固定不随机 → 同一背景下每次采样结果一致，高亮色/描边色不会随机跳变。
+            int areaW = Math.max(80, sw / 6), areaH = Math.max(48, sh / 6);
+            int cx = (int) (stage.getX() + sw * config.anchorX);
+            int cy = (int) (stage.getY() + sh / 2.0);
+            int ax = cx - areaW / 2, ay = cy - areaH / 2;
+            // 多屏负坐标/靠边时把采样块夹到所在屏幕内，避免截到屏幕外黑边拉低亮度
+            java.awt.Rectangle scr = null;
+            for (java.awt.GraphicsDevice dev : java.awt.GraphicsEnvironment
+                    .getLocalGraphicsEnvironment().getScreenDevices()) {
+                java.awt.Rectangle b = dev.getDefaultConfiguration().getBounds();
+                if (b.contains(cx, cy)) { scr = b; break; }
+            }
+            if (scr == null) scr = java.awt.GraphicsEnvironment
+                    .getLocalGraphicsEnvironment().getDefaultScreenDevice().getDefaultConfiguration().getBounds();
+            ax = Math.max(scr.x, Math.min(ax, scr.x + scr.width - areaW));
+            ay = Math.max(scr.y, Math.min(ay, scr.y + scr.height - areaH));
             java.awt.image.BufferedImage img = samplerRobot.createScreenCapture(
                     new java.awt.Rectangle(ax, ay, areaW, areaH));
-            // 块内随机抽取 K 个样本点（样本更多 → 估计更稳）；同时累加亮度与蓝/红通道
+            // 固定 8×6 网格均匀取 48 点（不再随机取点），累加亮度与蓝/红通道
+            final int COLS = 8, ROWS = 6, K = COLS * ROWS;
             long sumLum = 0, sumR = 0, sumB = 0;
-            final int K = 48;
-            for (int i = 0; i < K; i++) {
-                int px = bgRand.nextInt(areaW), py = bgRand.nextInt(areaH);
-                int rgb = img.getRGB(px, py);
-                int r = (rgb >> 16) & 0xff, g = (rgb >> 8) & 0xff, b = rgb & 0xff;
-                sumLum += (r * 299 + g * 587 + b * 114) / 1000;
-                sumR += r; sumB += b;
+            for (int gy = 0; gy < ROWS; gy++) {
+                for (int gx = 0; gx < COLS; gx++) {
+                    int px = Math.min(areaW - 1, (gx + 1) * areaW / (COLS + 1));
+                    int py = Math.min(areaH - 1, (gy + 1) * areaH / (ROWS + 1));
+                    int rgb = img.getRGB(px, py);
+                    int r = (rgb >> 16) & 0xff, g = (rgb >> 8) & 0xff, b = rgb & 0xff;
+                    sumLum += (r * 299 + g * 587 + b * 114) / 1000;
+                    sumR += r; sumB += b;
+                }
             }
             double lum = (double) sumLum / K;                 // 0-255
             double bMinusR = (double) (sumB - sumR) / K;       // 偏蓝程度
-            // EMA 平滑：抑制随机块位置/少量样本带来的噪声，避免描边色抖动
+            // EMA 平滑：抑制背景动态变化带来的噪声，避免颜色抖动
             bgLumEma = bgLumEma * 0.75 + lum * 0.25;
             // 偏蓝背景：降低“有效亮度”，使其在蓝底上倾向深色（深青）描边，提升对比
             double effBright = bgLumEma - Math.max(0, bMinusR) * 0.6;
             // 平滑过渡：t=0(暗背景→亮青) .. t=1(亮背景→深青)；区间 [100,156] 线性插值
             double t = (effBright - 100) / 56.0;
             if (t < 0) t = 0; else if (t > 1) t = 1;
+            // 当前行高亮色随背景明暗平滑过渡：暗背景 #00DCFF → 亮背景 #007DAF。
+            // 与描边共用同一 EMA/t，过渡连续无跳变；其他行色/透明度/毛玻璃均不受影响。
+            config.highlight = lerp(highlightDarkBg, highlightBrightBg, t);
             // 两色在 RGB 上线性插值（深青只是比亮青“暗一点”），实现深浅平滑过渡
-            javafx.scene.paint.Color bc = javafx.scene.paint.Color.rgb(90, 220, 255, 0.82); // 亮青
-            javafx.scene.paint.Color dc = javafx.scene.paint.Color.rgb(45, 150, 185, 0.82); // 深青（仅暗一点）
-            int rr = (int) (bc.getRed() * 255 + (dc.getRed() * 255 - bc.getRed() * 255) * t + 0.5);
-            int gg = (int) (bc.getGreen() * 255 + (dc.getGreen() * 255 - bc.getGreen() * 255) * t + 0.5);
-            int bb = (int) (bc.getBlue() * 255 + (dc.getBlue() * 255 - bc.getBlue() * 255) * t + 0.5);
-            config.strokeColor = javafx.scene.paint.Color.rgb(rr, gg, bb, 0.82);
+            if (config.strokeAuto) {
+                javafx.scene.paint.Color bc = javafx.scene.paint.Color.rgb(90, 220, 255, 0.82); // 亮青
+                javafx.scene.paint.Color dc = javafx.scene.paint.Color.rgb(45, 150, 185, 0.82); // 深青（仅暗一点）
+                int rr = (int) (bc.getRed() * 255 + (dc.getRed() * 255 - bc.getRed() * 255) * t + 0.5);
+                int gg = (int) (bc.getGreen() * 255 + (dc.getGreen() * 255 - bc.getGreen() * 255) * t + 0.5);
+                int bb = (int) (bc.getBlue() * 255 + (dc.getBlue() * 255 - bc.getBlue() * 255) * t + 0.5);
+                config.strokeColor = javafx.scene.paint.Color.rgb(rr, gg, bb, 0.82);
+            }
         } catch (Exception ex) {
             // 截图失败（无权限 / 无头环境）则维持当前描边色
         }
@@ -1333,6 +1356,29 @@ public class LyricRendererFX extends Application {
             lines = new ArrayList<>();
             totalEnd = 3.0;
             if (stage != null) renderFrame(rootPane, currentTime, scrollCtrl);
+        });
+    }
+
+    /**
+     * 外部切换配色：设置当前行高亮色（暗/亮背景两端）与光晕色。
+     * 传 null 的项保持原值；立即清掉旧光晕缓存使其按新色重建，并触发一次重绘。
+     * 注意 highlight 本身由 sampleBackground 每 700ms 按背景明暗插值覆盖，这里只改两端基准色。
+     */
+    public static void setColorScheme(String darkHex, String brightHex, String glowHex) {
+        Platform.runLater(() -> {
+            try {
+                if (darkHex != null) highlightDarkBg = Color.web(darkHex);
+                if (brightHex != null) highlightBrightBg = Color.web(brightHex);
+                if (glowHex != null) {
+                    config.glowColor = Color.web(glowHex);
+                    baseGlowImg = null;   // 光晕按新色重建
+                    baseGlowA = -1;
+                }
+                if (stage != null && rootPane != null && scrollCtrl != null)
+                    renderFrame(rootPane, currentTime, scrollCtrl);
+            } catch (Exception e) {
+                System.err.println("[3D] 设置配色失败: " + e);
+            }
         });
     }
 

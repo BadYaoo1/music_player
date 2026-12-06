@@ -195,9 +195,9 @@ public class BiliUidLyricService {
 
     // ==================== 歌词来源 ====================
 
-    /** 默认来源顺序：QQ → 网易云 → 酷狗 */
+    /** 默认来源顺序：网易云 → 酷狗 → QQ（三者都没搜到时再退回视频自带字幕） */
     public static final List<String> DEFAULT_SOURCE_ORDER =
-            java.util.Collections.unmodifiableList(java.util.Arrays.asList("qq", "netease", "kugou"));
+            java.util.Collections.unmodifiableList(java.util.Arrays.asList("netease", "kugou", "qq"));
 
     /** 由 Node 桥（lyric-bridge.js）负责的来源；网易云走 Java 侧直连 */
     private static final java.util.Set<String> NODE_SOURCES =

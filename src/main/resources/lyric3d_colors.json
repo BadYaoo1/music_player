@@ -1,0 +1,52 @@
+{
+  "presets": [
+    {
+      "name": "青蓝（默认）",
+      "highlightDark": "#00DCFF",
+      "highlightBright": "#007DAF",
+      "glow": "#00C8FF"
+    },
+    {
+      "name": "天蓝",
+      "highlightDark": "#5B9DFF",
+      "highlightBright": "#1E5FBF",
+      "glow": "#4A90FF"
+    },
+    {
+      "name": "翠绿",
+      "highlightDark": "#4ADE80",
+      "highlightBright": "#14803C",
+      "glow": "#34D399"
+    },
+    {
+      "name": "金黄",
+      "highlightDark": "#FFD54F",
+      "highlightBright": "#9A6B00",
+      "glow": "#FFC107"
+    },
+    {
+      "name": "橙红",
+      "highlightDark": "#FF9800",
+      "highlightBright": "#A24B00",
+      "glow": "#FF8F00"
+    },
+    {
+      "name": "玫红",
+      "highlightDark": "#FF6B9D",
+      "highlightBright": "#A81250",
+      "glow": "#FF4081"
+    },
+    {
+      "name": "紫色",
+      "highlightDark": "#C084FC",
+      "highlightBright": "#6B21A8",
+      "glow": "#A855F7"
+    },
+    {
+      "name": "银白",
+      "highlightDark": "#F8FAFC",
+      "highlightBright": "#64748B",
+      "glow": "#CBD5E1"
+    }
+  ]
+}
