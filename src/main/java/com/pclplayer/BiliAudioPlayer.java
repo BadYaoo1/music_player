@@ -102,6 +102,8 @@ public class BiliAudioPlayer {
     private String cookie = "";
     private String currentBvid = null;
     private File currentTempFile;
+    /** currentTempFile 是否由本程序创建：只有临时文件才允许删，用户拖进来的本地歌曲文件必须保留 */
+    private volatile boolean currentFileOwned = true;
     private volatile boolean ffmpegChecked = false, ffmpegAvailable = false;
     /** seek 后的短暂保护期：拖动进度条（尤其拖到接近末尾）时 MediaPlayer 可能误触发
      *  onEndOfMedia，若不屏蔽会被上层当成"播完"而跳下一首。 */
@@ -191,6 +193,58 @@ public class BiliAudioPlayer {
     }
 
     /**
+     * 直接播放本地音频文件（拖进歌单的歌曲）。
+     * <p>JavaFX Media 能直接解的（mp3/wav/m4a/aac/aiff）原样播；flac/ogg/ape 等先转成临时 mp3。
+     * 用户自己的文件永不删除：这里以 owned=false 交给 startLocalMedia，cleanupTemp 会跳过物理删除。
+     *
+     * @param key 用于标识当前曲目（这里传歌单条目的 local: 前缀 key），保证"自然播完"能被上层识别
+     */
+    public void playLocalFile(File src, String key) {
+        long reqId = requestCounter.incrementAndGet();
+        currentRequestId = reqId;
+        stopInternal();
+        new Thread(() -> {
+            File playable = src;
+            boolean owned = false;
+            String n = src.getName().toLowerCase(java.util.Locale.ROOT);
+            boolean direct = n.endsWith(".mp3") || n.endsWith(".wav") || n.endsWith(".m4a")
+                    || n.endsWith(".aac") || n.endsWith(".aiff") || n.endsWith(".aif");
+            if (!direct && isFfmpegAvailable()) {
+                File out = null;
+                try {
+                    out = Files.createTempFile("pcl-local-", ".mp3").toFile();
+                    out.deleteOnExit();
+                    ProcessBuilder pb = new ProcessBuilder(FfmpegUtil.command(), "-y",
+                            "-i", src.getAbsolutePath(), "-vn",
+                            "-acodec", "libmp3lame", "-ar", "44100", "-b:a", "192k",
+                            out.getAbsolutePath());
+                    pb.redirectErrorStream(true);
+                    Process p = pb.start();
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                        while (br.readLine() != null) { }
+                    }
+                    if (out.length() < 1024) {
+                        cleanupFile(out);
+                        System.out.println("[audio] 本地转码产物无效，尝试直接播放原文件: " + src.getName());
+                    } else {
+                        playable = out;
+                        owned = true;
+                    }
+                } catch (Exception e) {
+                    System.out.println("[audio] 本地转码失败: " + e.getMessage());
+                    if (out != null) cleanupFile(out);
+                }
+            }
+            final File pf = playable;
+            final boolean ow = owned;
+            Platform.runLater(() -> {
+                if (reqId != currentRequestId) { if (ow) cleanupFile(pf); return; }
+                startLocalMedia(pf, key, ow);
+            });
+        }, "local-audio").start();
+    }
+
+    /**
      * 预渲染（预取）下一首：后台线程完成 解析cid → 取音频地址 → 下载+转码，
      * 把转码后的临时文件缓存起来；后续 playBvid 命中缓存时直接本地播放，省掉网络/转码等待。
      * 失败静默忽略；已请求/已缓存/正在播放的会跳过，性能友好（单首串行、限容 2 首）。
@@ -235,13 +289,23 @@ public class BiliAudioPlayer {
 
     /** ★ 修复 NPE：用 final 局部变量持有 mp */
     private void startLocalMedia(File tmp, String forBvid) {
+        startLocalMedia(tmp, forBvid, true);
+    }
+
+    /**
+     * @param owned true = 本程序生成的临时文件，切歌/停止时可以删；
+     *              false = 用户自己的本地音频，任何情况下都不能删
+     */
+    private void startLocalMedia(File tmp, String forBvid, boolean owned) {
         try {
             // ★ 关键：这里才设 currentBvid——文件已经就绪，/api/state 立刻返回新 bvid + /__audio 立刻返回新文件
             this.currentBvid = forBvid;
-            // 保留旧文件引用 → 先设新文件（/__audio 立刻可读新文件） → 再删旧文件
+            // 保留旧文件引用 → 先设新文件（/__audio 立刻可读新文件） → 再删旧文件（仅限自己生成的临时文件）
             File old = currentTempFile;
+            boolean oldOwned = currentFileOwned;
             currentTempFile = tmp;
-            if (old != null && !old.equals(tmp)) cleanupFile(old);
+            currentFileOwned = owned;
+            if (old != null && !old.equals(tmp) && oldOwned) cleanupFile(old);
             System.out.println("[audio] startLocalMedia: file=" + tmp.getName() + " (" + tmp.length() + "B)"
                 + " bvid=" + forBvid);
 
@@ -580,7 +644,11 @@ public class BiliAudioPlayer {
     }
 
     private void cleanupTemp() {
-        if (currentTempFile != null) { cleanupFile(currentTempFile); currentTempFile = null; }
+        if (currentTempFile != null) {
+            if (currentFileOwned) cleanupFile(currentTempFile);
+            currentTempFile = null;
+            currentFileOwned = true;
+        }
     }
     private void cleanupFile(File f) {
         if (f != null) { try { Files.deleteIfExists(f.toPath()); } catch (IOException ignore) {} }

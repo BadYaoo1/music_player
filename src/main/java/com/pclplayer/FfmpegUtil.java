@@ -195,4 +195,36 @@ public final class FfmpegUtil {
         }
         return out;
     }
+
+    /**
+     * 按时间区间裁剪音频（秒），输出 44.1k / 16bit / 立体声 WAV。
+     * 与转码同一套参数，导出格式统一，后续做人声分离也不用再转。
+     */
+    public static void trim(File input, double startSec, double endSec, File out) throws Exception {
+        String cmd = command();
+        if (cmd == null) {
+            throw new IllegalStateException("未检测到 ffmpeg，请先在工具箱里点「下载」");
+        }
+        double start = Math.max(0, startSec);
+        double duration = Math.max(0.05, endSec - start);
+        ProcessBuilder pb = new ProcessBuilder(
+                cmd, "-y",
+                "-ss", String.format(java.util.Locale.ROOT, "%.3f", start),
+                "-t", String.format(java.util.Locale.ROOT, "%.3f", duration),
+                "-i", input.getAbsolutePath(),
+                "-vn", "-ac", "2", "-ar", "44100", "-acodec", "pcm_s16le",
+                out.getAbsolutePath());
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        try (InputStream in = p.getInputStream()) {
+            in.transferTo(OutputStream.nullOutputStream());
+        }
+        if (!p.waitFor(300, TimeUnit.SECONDS)) {
+            p.destroyForcibly();
+            throw new Exception("FFmpeg 裁剪超时（文件过大或已损坏）");
+        }
+        if (p.exitValue() != 0) {
+            throw new Exception("FFmpeg 裁剪失败（退出码 " + p.exitValue() + "）");
+        }
+    }
 }

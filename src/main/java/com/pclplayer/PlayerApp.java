@@ -15,6 +15,7 @@ import javafx.beans.value.ChangeListener;
 import javafx.geometry.Insets;
 import javafx.scene.effect.DropShadow;
 import javafx.scene.effect.GaussianBlur;
+import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
 import javafx.geometry.Rectangle2D;
 import javafx.scene.Cursor;
@@ -28,8 +29,13 @@ import javafx.scene.image.PixelWriter;
 import javafx.scene.image.WritableImage;
 import javafx.scene.input.MouseEvent;
 import javafx.scene.input.ScrollEvent;
+import javafx.scene.input.DragEvent;
 import javafx.scene.input.Dragboard;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyEvent;
 import javafx.scene.input.TransferMode;
+import javafx.scene.canvas.Canvas;
+import javafx.scene.canvas.GraphicsContext;
 import javafx.scene.layout.*;
 import javafx.scene.paint.Color;
 import javafx.scene.paint.CycleMethod;
@@ -37,8 +43,10 @@ import javafx.scene.paint.LinearGradient;
 import javafx.scene.paint.Stop;
 import javafx.scene.shape.Circle;
 import javafx.scene.shape.Rectangle;
+import javafx.scene.shape.StrokeLineCap;
 import javafx.scene.text.Font;
 import javafx.scene.text.FontWeight;
+import javafx.scene.text.Text;
 import javafx.scene.web.WebEngine;
 import javafx.scene.web.WebView;
 import javafx.scene.effect.DropShadow;
@@ -139,6 +147,12 @@ public class PlayerApp extends Application {
     // 设置页分类切换批次号：连点侧栏时靠它作废尚未执行完的旧切换，避免塞回过期面板
     private int settingsSwitchToken = 0;
     private Timeline settingsSwitchOutTL;      // 设置页旧面板的滑出动画（连点时需停掉上一条）
+    private Timeline settingsSwitchInTL;       // 设置页新面板的滑入动画（连点时先停掉，避免与滑出抢属性）
+
+    // ===== 窗口尺寸响应：大窗口时主要文字适当放大 =====
+    private double uiFontScale = 1.0;          // 主要文字字号倍率（1.0~1.28）
+    private PauseTransition uiScaleDebounce;   // 拖拽缩放时的去抖，避免每帧刷字体
+    private Timeline tabIndicatorTL;           // 顶部导航选中指示条的滑动动画
 
     // ===== 工具箱：下载音乐 =====
     private File downloadDir = null;             // 下载目录（null 时默认用 用户目录/Music/PlainBMusicPlayer）
@@ -146,7 +160,10 @@ public class PlayerApp extends Application {
     private volatile boolean downloadCancel = false;
 
     // ===== 工具箱：人声分离 =====
-    private final VocalSeparationService separationService = new VocalSeparationService();
+    // 惰性创建：VocalSeparationService 依赖 ONNX Runtime（ai.onnxruntime.*），
+    // 如果在字段初始化时就 new，一旦运行环境缺 onnxruntime jar，PlayerApp 构造阶段就会
+    // NoClassDefFoundError 直接闪退。改成用到时才创建，这样缺依赖只会让分离功能报错，不影响启动。
+    private volatile VocalSeparationService separationService = null;
     private volatile boolean separating = false;
     /** 上次选择的分离输出目录（null = 默认 音乐/分离结果） */
     private File separationOutDir = null;
@@ -168,6 +185,16 @@ public class PlayerApp extends Application {
     // ===== 歌单记忆：记录上次选择的收藏夹 =====
     private FavFolder lastSelectedFolder = null;
     Map<FavFolder, List<FavVideo>> folderVideoCache = new HashMap<>();
+
+    // ===== 本地歌单（拖入文件夹/歌曲创建，只改本地记录，不碰 B 站收藏夹）=====
+    private final List<LocalPlaylist> localPlaylists = new ArrayList<>();
+    private LocalPlaylist lastLocalPlaylist = null;    // 歌单页当前选中的本地歌单（拖入歌曲的目标）
+    private List<FavVideo> localPlayingSongs = null;   // 本地歌单正在播放的队列
+    private VBox localRowsBox = null;                  // 当前本地歌单的歌曲列表容器
+    private ComboBox<LocalPlaylist> localPlaylistCombo = null;
+    private Label localStatusLabel = null;
+    private boolean localComboSync = false;            // 程序化切换本地歌单下拉时跳过回调
+    private StackPane dropOverlay = null;              // 拖入音频时的全窗提示层
 
     // ===== B 站音频播放器 =====
     private BiliAudioPlayer audioPlayer;
@@ -227,10 +254,32 @@ public class PlayerApp extends Application {
     private Label searchStatusLabel = null;
     private final List<FavVideo> searchResults = new ArrayList<>();
     private volatile int searchToken = 0;           // 连点搜索时作废旧请求的回调
+    private final List<String> searchHistory = new ArrayList<>();   // 最近搜索（最多 10 条，落盘保存）
+    private HBox searchHistoryBox = null;           // 历史词条容器（无结果时才显示）
+    private Button searchBtnRef = null;             // 「搜索」按钮引用：搜索中切换文案/禁用
+    private volatile boolean searching = false;     // 是否正在搜索（防重复请求）
     private int playlistLoadedCount = 0;            // 已渲染的行数（懒加载进度，滚动到指定歌曲时需要它）
 
     private static final String COOKIE_FILE =
             System.getProperty("user.home") + "/.pcl-player/bili_cookie.txt";
+
+    /** 自定义背景图片目录：放在软件目录下，用户把图片直接丢进去即可，设置页下拉里能选到 */
+    private static final String BG_DIR = new File(appHomeDir(), "backgrounds").getAbsolutePath();
+
+    /** 软件所在目录：打包版取 exe 同级目录（jar 在 <安装目录>\app 下），开发环境取工作目录 */
+    private static File appHomeDir() {
+        try {
+            File code = new File(PlayerApp.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            if (code.isFile()) {                       // 打包版：<安装目录>\app\xxx.jar
+                File app = code.getParentFile();
+                if (app != null && app.getParentFile() != null) return app.getParentFile();
+                if (app != null) return app;
+            }
+        } catch (Exception ignored) {
+            // 取不到就用工作目录兜底
+        }
+        return new File(System.getProperty("user.dir", "."));
+    }
 
     // ===== 单实例：防止重复启动（开发版与打包版 exe 共用同一把锁）=====
     /**
@@ -247,6 +296,9 @@ public class PlayerApp extends Application {
     // ===== 播放设置（持久化到 settings.properties）=====
     private static final String SETTINGS_FILE =
             System.getProperty("user.home") + "/.pcl-player/settings.properties";
+    /** 本地歌单存储：每行 "P<TAB>歌单名" 或 "S<TAB>音频文件绝对路径" */
+    private static final String LOCAL_PLAYLIST_FILE =
+            System.getProperty("user.home") + "/.pcl-player/local_playlists.txt";
     /** 拖入字体的持久化副本存放目录（位于应用数据目录下），原文件挪走/删除也不影响 */
     private static final String FONTS_DIR =
             System.getProperty("user.home") + "/.pcl-player/fonts";
@@ -445,6 +497,12 @@ public class PlayerApp extends Application {
     private Rectangle rootClip;             // 窗口圆角裁剪：随"圆角半径"实时更新
     private BorderPane titleBar;            // 顶栏：随顶栏不透明度/磨砂强度实时更新（磨砂颗粒，保持原样）
     private boolean cardBlurEnabled = true; // 播放页左/右卡片毛玻璃：局部 DWM 模糊窗口背后桌面（仅 Windows）
+    private String backgroundImagePath = null; // 自定义背景图片路径（PCL 风格），null = 未设置
+    private int bgImageOpacity = 100;          // 背景图片不透明度 0~100
+    private int bgImageBlur = 0;               // 背景图片模糊强度 0~30（边缘用图形拉伸补足，不会露白边）
+    private Pane bgImageLayer;                 // 背景图片层：位于白底/淡蓝层之上、页面内容之下
+    private Canvas bgImageCanvas;              // 背景图的绘制画布（按 cover 精确裁切，避免宽高比错乱）
+    private Image bgSourceImage;               // 已解码的原始背景图（模糊重算时复用，避免重复读盘）
     private String appTheme = "默认浅蓝";    // 当前主题名（持久化到 settings.properties）
     private VBox leftPlayer;                // 播放页左侧卡片节点（毛玻璃区域之一）
     private WinDef.HWND mainHwnd = null;    // 主窗口原生句柄（毛玻璃用，惰性获取）
@@ -547,7 +605,7 @@ public class PlayerApp extends Application {
         // 否则会把设置面板换成播放页、导致画面错乱。设置面板由调用方 refreshAppearancePanel() 单独刷新。
         mainContentCache = createMainContent();
         if (isOnPlayerPage() && centerStack != null && currentCenterPage != null) {
-            ScrollPane fresh = wrapInScroll(mainContentCache);
+            ScrollPane fresh = wrapInScroll(mainContentCache, false);
             int idx = centerStack.getChildren().indexOf(currentCenterPage);
             if (idx >= 0) {
                 centerStack.getChildren().set(idx, fresh);
@@ -820,18 +878,53 @@ public class PlayerApp extends Application {
         public final String bvid;
         public String upName;   // 可变：缺作者时由元数据补齐
         public String title;
-        public final int duration;
+        public int duration;    // 本地歌曲第一次播放后由 MediaPlayer 回报真实时长
+        /** 非空 = 本地歌曲（拖进歌单的音频文件），bvid 用 "local:绝对路径" 作唯一键 */
+        public final File localFile;
 
         public FavVideo(String bvid, String title, String upName, int duration) {
+            this(bvid, title, upName, duration, null);
+        }
+
+        private FavVideo(String bvid, String title, String upName, int duration, File localFile) {
             this.bvid = bvid;
             this.title = title;
             this.upName = upName;
             this.duration = duration;
+            this.localFile = localFile;
+        }
+
+        /** 本地音频文件 → 歌单条目（标题取文件名去扩展名） */
+        public static FavVideo local(File f) {
+            String name = f.getName();
+            int dot = name.lastIndexOf('.');
+            String title = dot > 0 ? name.substring(0, dot) : name;
+            return new FavVideo("local:" + f.getAbsolutePath(), title, "本地音乐", 0, f);
+        }
+
+        public boolean isLocal() {
+            return localFile != null;
         }
 
         public String durationStr() {
+            if (duration <= 0) return isLocal() ? "--:--" : "0:00";
             int m = duration / 60, s = duration % 60;
             return m + ":" + (s < 10 ? "0" + s : s);
+        }
+    }
+
+    /** 本地歌单：拖入文件夹/歌曲创建，内容只存在本机（local_playlists.txt），与 B 站无关 */
+    public static class LocalPlaylist {
+        public String name;
+        public final List<FavVideo> songs = new ArrayList<>();
+
+        public LocalPlaylist(String name) {
+            this.name = name;
+        }
+
+        @Override
+        public String toString() {
+            return name + " (" + songs.size() + ")";
         }
     }
 
@@ -869,6 +962,7 @@ public class PlayerApp extends Application {
             System.err.println("[icon] 加载 app_icon.png 失败: " + ex);
         }
         loadSettings();   // 先读设置（含自定义字体路径）
+        loadLocalPlaylists();   // 本地歌单（拖入创建的）
         initHotkeys();    // 初始化全局快捷键（Windows 下安装钩子）
         // 加载嵌入字体 Computer Modern Italic（cmunit.otf，自由字体）；失败则回退系统字体
         try (java.io.InputStream fontIs = getClass().getResourceAsStream("/fonts/cmunit.otf")) {
@@ -959,6 +1053,11 @@ public class PlayerApp extends Application {
                 Platform.runLater(() -> {
                     lastKnownTotal = total;
                     lastProgressMs = cur;
+                    // 本地歌曲：第一次播完拿到真实时长后记到条目上，歌单里就不再显示 --:--
+                    if (currentFavVideo != null && currentFavVideo.isLocal()
+                            && currentFavVideo.duration <= 0 && total > 0) {
+                        currentFavVideo.duration = (int) Math.round(total / 1000.0);
+                    }
                     // 拖动进度条期间，歌词与进度条由拖动监听实时驱动，这里不回写，
                     // 否则 onProgress 携带的"实际播放位置"会把歌词覆盖回拖动前的位置。
                     if (!seeking) {
@@ -1008,13 +1107,29 @@ public class PlayerApp extends Application {
         centerWhiteBg.setOpacity(whiteBgOpacity / 100.0);   // 初始即按白色底不透明度字段生效
         bgBlue = new Region();
         bgBlue.setMouseTransparent(true);
-        bgBlue.setTranslateX(0);            // 起始在播放页：淡蓝停在右侧
+        bgBlue.setTranslateX(0);            // 先置 0，首次布局后由 alignBgBlueToSidebar 对齐到右侧歌词列
         // 初始透明度即按浅蓝背景不透明度字段生效（设置里调低后进入播放页也直接是淡蓝，而非满蓝）
         bgBlue.setOpacity(blueTargetOpacity(0));
         applyBgBlueFrost();                 // 设渐变底 + 磨砂颗粒；强度随「磨砂颗粒强度」滑块实时变
-        centerStack = new StackPane(centerWhiteBg, bgBlue);
+        // 自定义背景图层：压在淡蓝层之上、页面之下，铺满内容区（PCL 风格）
+        bgImageCanvas = new Canvas();
+        bgImageLayer = new Pane(bgImageCanvas);
+        bgImageLayer.setMouseTransparent(true);
+        bgImageLayer.setVisible(false);
+        // 模糊时画布会比可视区大一圈（四周留出余量供采样），这里裁掉溢出部分
+        Rectangle bgClip = new Rectangle();
+        bgClip.widthProperty().bind(bgImageLayer.widthProperty());
+        bgClip.heightProperty().bind(bgImageLayer.heightProperty());
+        bgImageLayer.setClip(bgClip);
+        // 窗口缩放时按新尺寸重画（cover 裁切依赖实际宽高，不能靠百分比背景）
+        bgImageLayer.widthProperty().addListener((o, ov, nv) -> drawBackgroundImage());
+        bgImageLayer.heightProperty().addListener((o, ov, nv) -> drawBackgroundImage());
+        centerStack = new StackPane(centerWhiteBg, bgImageLayer, bgBlue);
         centerStack.setBackground(Background.EMPTY);
-        ScrollPane mainScroll = wrapInScroll(mainContentCache);
+        ScrollPane mainScroll = wrapInScroll(mainContentCache, false);
+        // 播放页是自适应布局（封面/列表都跟着窗口缩放），不需要滚动条；
+        // 留着 AS_NEEDED 会在窗口变小时冒出一条灰条，还会挤得内容左右错位
+        mainScroll.setVbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
         centerStack.getChildren().add(mainScroll);
         currentCenterPage = mainScroll;
         // BorderPane 布局：标题栏占顶部，内容区在下方（无需再用 padding 让位）
@@ -1029,7 +1144,18 @@ public class PlayerApp extends Application {
         // 窗口宽度变化（拖动边缘缩放）时，淡蓝层要跟着左侧栏重新对齐：
         // 它的落点是 -(窗口宽-侧栏宽)，原本只在切页时算一次，缩放后蓝色带会停在旧位置，
         // 与左侧栏错位、看着像背景在漂。
-        root.widthProperty().addListener((o, ov, nv) -> alignBgBlueToSidebar());
+        root.widthProperty().addListener((o, ov, nv) -> {
+            alignBgBlueToSidebar();
+            // 布局完成后再按真实视口对齐一次（播放页要按右列真实起点落位）
+            Platform.runLater(this::alignBgBlueToSidebar);
+        });
+        // 内容区自身宽度变化时同步蓝层（root 宽变化与 centerStack 落位不在同一帧，只跟 root 会慢一拍）
+        centerStack.widthProperty().addListener((o, ov, nv) -> alignBgBlueToSidebar());
+        // 大窗口下主要文字适当放大；拖拽缩放时去抖，避免每帧重排字体
+        uiScaleDebounce = new PauseTransition(Duration.millis(140));
+        uiScaleDebounce.setOnFinished(e -> updateResponsiveFontScale());
+        root.widthProperty().addListener((o, ov, nv) -> uiScaleDebounce.playFromStart());
+        root.heightProperty().addListener((o, ov, nv) -> uiScaleDebounce.playFromStart());
 
         // 窗口投影：用一个比面板大一圈、四周留透明边距的透明外层容器承载 DropShadow。
         // 阴影挂在外层（不被 root 自身的圆角 clip 裁掉），按 root 的圆角轮廓生成，呈正常软件那种柔和投影。
@@ -1039,6 +1165,18 @@ public class PlayerApp extends Application {
         windowRoot.setEffect(new DropShadow(20, 0, 8, Color.rgb(0, 0, 0, 0.30)));
         Scene scene = new Scene(windowRoot, INIT_W + 2 * SHADOW_M, INIT_H + 2 * SHADOW_M);
         scene.setFill(Color.TRANSPARENT);
+        // 剪辑器快捷键：全局只挂一次，剪辑面板不在场景里时 handler 自己会忽略
+        scene.addEventFilter(KeyEvent.KEY_PRESSED, this::handleClipShortcut);
+        // 启动动画（参考鸿蒙开机：光环聚拢 + 呼吸扩散），盖在内容上，播完自动让位
+        Node startupSplash = buildStartupSplash();
+        windowRoot.getChildren().add(startupSplash);
+        // 拖入音频的提示层（默认隐藏、不挡鼠标）
+        dropOverlay = buildDropOverlay();
+        windowRoot.getChildren().add(dropOverlay);
+        // 拖入文件夹 / 歌曲：自动新建本地歌单 / 加入当前本地歌单（只改本地记录）
+        windowRoot.addEventHandler(DragEvent.DRAG_OVER, this::handleAudioDragOver);
+        windowRoot.addEventHandler(DragEvent.DRAG_EXITED, e -> showDropOverlay(false));
+        windowRoot.addEventHandler(DragEvent.DRAG_DROPPED, this::handleAudioDrop);
 
         try {
             scene.getStylesheets().add(getClass().getResource("/scrollbar.css").toExternalForm());
@@ -1057,6 +1195,9 @@ public class PlayerApp extends Application {
         }
         // 启动时也要注入动态主题样式表：否则上次选的是暗色主题，静态 CSS 里的浅色卡片会一直生效
         applyDynamicThemeCss();
+        // 启动时应用自定义背景图：目录里有多张就随机选一张（需在 Scene 建好之后）
+        new File(BG_DIR).mkdirs();   // 背景图目录：先建好，用户直接往里丢图片
+        applyBackgroundFromDisk(true);
 
         stage.initStyle(StageStyle.TRANSPARENT);
         stage.setScene(scene);
@@ -1097,6 +1238,11 @@ public class PlayerApp extends Application {
 
         root.setOpacity(0);
         stage.show();
+        playStartupSplash(startupSplash);   // 启动动画：约 2.2s 播完，先于网络/歌单加载收尾
+        // 首帧布局后再对齐一次蓝层：播放页的蓝只铺右侧歌词列，避免启动瞬间先铺满整屏
+        Platform.runLater(this::alignBgBlueToSidebar);
+        // 首帧按实际窗口大小定一次字号倍率（大窗口放大主要文字）
+        Platform.runLater(this::updateResponsiveFontScale);
 
         // ===== 首次启动免责声明 =====
         if (!disclaimerShown) {
@@ -1147,6 +1293,26 @@ public class PlayerApp extends Application {
 
         // 启动时自动加载上次播放所在的收藏夹，让播放页列表直接有内容（并支持连播）
         restoreLastFolder();
+
+        // 上次播的是本地歌曲：直接在本地歌单里找到它播放，不走 B 站接口
+        if (lastPlayedBvid != null && lastPlayedBvid.startsWith("local:")) {
+            FavVideo lv = findLocalSong(lastPlayedBvid);
+            if (lv != null && lv.localFile != null && lv.localFile.exists()) {
+                LocalPlaylist pl = localPlaylistOf(lv);
+                if (pl != null) {
+                    playingQueue = pl.songs;
+                    localPlayingSongs = pl.songs;
+                    syncedVideos = pl.songs;
+                    syncedFolderTitle = pl.name;
+                    lastLocalPlaylist = pl;
+                    lastFavTab = 3;
+                }
+                playTrack(lv);
+                pauseOnReady = !autoPlayOnStartup;   // 自动播放关闭时：媒体就绪后立刻暂停
+                return;
+            }
+            lastPlayedBvid = null;
+        }
 
         if (lastPlayedBvid == null) return;
 
@@ -1389,6 +1555,11 @@ public class PlayerApp extends Application {
         navStack.getChildren().addAll(tabBox, tabIndicator);
 
         bar.setCenter(navStack);
+        // 窗口缩放/字号变化后导航项位置会变，指示条要重新贴齐（动画进行中不抢，等它跑完）
+        tabBox.layoutBoundsProperty().addListener((o, ov, nv) -> {
+            if (tabIndicatorTL != null && tabIndicatorTL.getStatus() == Animation.Status.RUNNING) return;
+            positionIndicatorToSelected();
+        });
 
         HBox winBtns = new HBox(8);
         winBtns.setAlignment(Pos.CENTER_RIGHT);
@@ -1460,18 +1631,30 @@ public class PlayerApp extends Application {
                         new KeyValue(tabIndicator.layoutXProperty(), toX, Interpolator.EASE_BOTH),
                         new KeyValue(tabIndicator.prefWidthProperty(), toW, Interpolator.EASE_BOTH))
         );
+        if (tabIndicatorTL != null) tabIndicatorTL.stop();
+        tabIndicatorTL = tl;
         tl.play();
     }
 
     // ==================== 播放页 ====================
-    /** 把页面包进 ScrollPane：窗口缩小时内容可滚动，避免被 root 的圆角 clip 裁切 */
+    /** 把页面包进 ScrollPane：窗口缩小时内容可滚动，避免被 root 的圆角 clip 裁切（默认挂平滑滚动） */
     private ScrollPane wrapInScroll(Node page) {
+        return wrapInScroll(page, true);
+    }
+
+    /**
+     * smoothScroll=false 用于播放页：那一页是固定自适应布局、不显示滚动条，
+     * 挂了捕获过滤器反而会抢走内层列表的滚轮事件。
+     */
+    private ScrollPane wrapInScroll(Node page, boolean smoothScroll) {
         ScrollPane sp = new ScrollPane(page);
         sp.setFitToWidth(true);
         sp.setFitToHeight(true);
-        sp.setHbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
+        // 横向永不需要：内容都按宽度自适应，出现横向滚动条只会在缩放时"莫名"闪出来
+        sp.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
         sp.setVbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
         sp.setStyle("-fx-background-color:transparent;-fx-background:transparent;-fx-padding:0;");
+        if (smoothScroll) attachSmoothVerticalScroll(sp);   // 页面级滚动也走缓动
         return sp;
     }
 
@@ -1485,7 +1668,7 @@ public class PlayerApp extends Application {
         return (n instanceof ScrollPane) ? ((ScrollPane) n).getContent() : n;
     }
 
-    /** 淡蓝层落点：播放页(0)=右侧(0)，歌单(1)/设置(3)=左侧(-0.56w)，搜索(2)=无蓝移出(-w) */
+    /** 淡蓝层落点：播放页(0)=右侧歌词列起点(0.36w)，歌单(1)/设置(3)=左侧(-0.56w)，搜索(2)=无蓝移出(-w) */
     // 左导航栏默认宽度：sidebar 的 minWidth=180 且内容不足 180，实际即 180；
     // 布局出真实宽度后优先用它，让淡蓝精确对齐侧栏右缘
     private static final double SIDEBAR_W = 180;
@@ -1497,25 +1680,38 @@ public class PlayerApp extends Application {
         return SIDEBAR_W;
     }
 
+    /** 播放页左侧（封面/控制区）的列宽占比，与 createMainContent 的列约束保持一致 */
+    private static final double PLAYER_LEFT_COLUMN_RATIO = 0.36;
+
     private double blueTargetX(int idx, double w) {
-        if (idx == 0) return 0;                            // 播放页：淡蓝在右侧
+        if (idx == 0) return playerBlueOffset(w);          // 播放页：蓝只铺右侧歌词/歌单那一列，不再包住左半屏
         if (idx == 1 || idx == 3) return -(w - sidebarWidthFor(idx)); // 歌单/设置：淡蓝仅覆盖左导航栏
         return -w;                                         // 搜索页：移出视野（同时不透明度为 0）
     }
 
+    /** 播放页蓝层的落点：右列（歌词/歌单）起点。
+     *  播放页不显示滚动条，直接按列宽占比算即可——避免缩放时读视口尺寸滞后导致蓝层与列边界差几像素。 */
+    private double playerBlueOffset(double w) {
+        return w * PLAYER_LEFT_COLUMN_RATIO;
+    }
+
     /**
-     * 把淡蓝层重新对齐到当前页左侧栏的右边缘。
-     * 歌单/设置页的蓝只盖住左侧栏那一段，落点是 -(窗口宽-侧栏宽)；
-     * 拖动窗口边缘改变大小时必须重算，否则蓝色带会与侧栏错位（背景看着在漂）。
+     * 把淡蓝层重新对齐到当前页的落点。
+     * 播放页的蓝只占右侧歌词列（左缘对齐左列宽度）；歌单/设置页的蓝只盖住左侧栏那一段，落点是 -(窗口宽-侧栏宽)。
+     * 拖动窗口边缘改变大小时必须重算，否则蓝色带会与内容错位（背景看着在漂）。
      */
     private void alignBgBlueToSidebar() {
         if (bgBlue == null || centerStack == null) return;
         // 切页动画进行中不抢：动画自带落点，等它跑完
         if (centerSwitchTL != null && centerSwitchTL.getStatus() == javafx.animation.Animation.Status.RUNNING) return;
         int idx = pendingNavIndex;
-        if (idx != 1 && idx != 3) return;                 // 只有歌单/设置页的蓝需要贴左侧栏
+        if (idx != 0 && idx != 1 && idx != 3) return;     // 播放页/歌单页/设置页才需要对齐
         double w = centerStack.getWidth() > 1 ? centerStack.getWidth() : root.getWidth();
         if (w <= 1) return;
+        if (idx == 0) {                                    // 播放页：蓝层左缘落在右列起点
+            bgBlue.setTranslateX(playerBlueOffset(w));
+            return;
+        }
         double s = sidebarWidthFor(idx);
         if (s <= 1) return;
         bgBlue.setTranslateX(-(w - s));
@@ -1525,6 +1721,71 @@ public class PlayerApp extends Application {
     private double blueTargetOpacity(int idx) {
         double vis = (idx == 0 || idx == 1 || idx == 3) ? 1.0 : 0.0;
         return vis * Math.max(0.0, Math.min(1.0, bgBlueOpacity / 100.0));
+    }
+
+    // ==================== 窗口尺寸响应：大窗口放大主要文字 ====================
+
+    /**
+     * 按窗口大小给主要文字一个温和的字号倍率：以 1280×800 为 1.0 基准，最大 1.28 倍。
+     * 小窗口保持不变（不缩小），保证最小尺寸下内容仍然完整。
+     */
+    private void updateResponsiveFontScale() {
+        if (root == null) return;
+        double w = root.getWidth(), h = root.getHeight();
+        if (w <= 1 || h <= 1) return;
+        double s = Math.min(w / 1280.0, h / 800.0);
+        s = Math.max(1.0, Math.min(1.28, s));
+        if (Math.abs(s - uiFontScale) < 0.02) return;   // 变化太小就别折腾，避免反复重排
+        uiFontScale = s;
+        applyFontScaleToMainTexts();
+    }
+
+    /** 把当前倍率套到主要文字：播放页标题/歌手/时间、右侧歌单标题与行标题、顶部导航、两个侧栏 */
+    private void applyFontScaleToMainTexts() {
+        if (leftTitle != null) {
+            // 只改字号不碰文字内容（英文粗斜体字形由 applyLeftTitleFont 负责替换，这里不动）
+            leftTitle.setFont(Font.font(Font.getDefault().getFamily(), FontWeight.BOLD, 20 * uiFontScale));
+        }
+        if (leftArtist != null) {
+            leftArtist.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:" + scaledPx(14) + "px;");
+        }
+        if (leftTime != null) {
+            leftTime.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:" + scaledPx(11) + "px;");
+        }
+        if (playlistTitleLabel != null) {
+            playlistTitleLabel.setStyle("-fx-text-fill:" + C_TEXT + ";-fx-font-size:" + scaledPx(13)
+                    + "px;-fx-font-weight:bold;");
+        }
+        if (listContainer != null) {
+            for (Node n : listContainer.getChildren()) {
+                if (n.getProperties().get("titleLabel") instanceof Label lbl) {
+                    lbl.setStyle("-fx-text-fill:" + C_TEXT + ";-fx-font-size:" + scaledPx(13) + "px;");
+                }
+            }
+        }
+        for (NavButton nb : navButtons) nb.refreshFontScale(uiFontScale);
+        refreshNavLabelFonts();
+    }
+
+    /** 侧栏（设置/歌单）文字跟着倍率走；字重按当前选中项恢复 */
+    private void refreshNavLabelFonts() {
+        for (int i = 0; i < settingsNavCells.size(); i++) {
+            if (settingsNavCells.get(i).getProperties().get("label") instanceof Label lb) {
+                lb.setFont(Font.font(Font.getDefault().getFamily(),
+                        i == currentSettingsTab ? FontWeight.BOLD : FontWeight.NORMAL, 13 * uiFontScale));
+            }
+        }
+        for (int i = 0; i < favNavCells.size(); i++) {
+            if (favNavCells.get(i).getProperties().get("label") instanceof Label lb) {
+                lb.setFont(Font.font(Font.getDefault().getFamily(),
+                        i == currentFavTab ? FontWeight.BOLD : FontWeight.NORMAL, 13 * uiFontScale));
+            }
+        }
+    }
+
+    /** 字号乘以当前倍率，保留一位小数（内联样式里写整数 px 更稳） */
+    private String scaledPx(double base) {
+        return String.valueOf(Math.round(base * uiFontScale * 10) / 10.0);
     }
 
     /** 应用浅蓝背景不透明度：按当前所在页的目标可见度即时刷新（拖动滑块时实时预览） */
@@ -1553,15 +1814,125 @@ public class PlayerApp extends Application {
                 + ";-card-bg:" + rgba(theme("panel"), a) + ";");
     }
 
-    /** 应用浅蓝背景：渐变底（左侧透明、右侧淡蓝）+ 高斯模糊；模糊强度由独立的「浅蓝背景模糊」滑块控制 */
+    /** 惰性取分离服务：首次真正用到时才加载 ONNX Runtime，避免缺依赖时连主界面都起不来 */
+    private VocalSeparationService separationService() {
+        if (separationService == null) {
+            synchronized (this) {
+                if (separationService == null) separationService = new VocalSeparationService();
+            }
+        }
+        return separationService;
+    }
+
+    /** backgrounds 文件夹里的所有图片（按文件名排序），目录不存在返回 null */
+    private static File[] backgroundImageFiles() {
+        File[] files = new File(BG_DIR).listFiles(f -> f.isFile() && isBackgroundImage(f.getName()));
+        if (files != null) {
+            Arrays.sort(files, Comparator.comparing(File::getName, String.CASE_INSENSITIVE_ORDER));
+        }
+        return files;
+    }
+
+    /** 取 backgrounds 文件夹里的第一张图，没有则返回 null */
+    private static String firstBackgroundImage() {
+        File[] files = backgroundImageFiles();
+        return files == null || files.length == 0 ? null : files[0].getAbsolutePath();
+    }
+
+    /** 随机取 backgrounds 文件夹里的一张图，没有则返回 null */
+    private static String randomBackgroundImage() {
+        File[] files = backgroundImageFiles();
+        return files == null || files.length == 0 ? null : files[new Random().nextInt(files.length)].getAbsolutePath();
+    }
+
+    /** 从 backgrounds 文件夹应用背景：random=true 随机挑一张（启动/换一张），否则用第一张 */
+    private void applyBackgroundFromDisk(boolean random) {
+        backgroundImagePath = random ? randomBackgroundImage() : firstBackgroundImage();
+        bgSourceImage = null;
+        applyCustomBackgroundImage();
+    }
+
+    /** 是否是允许用作背景的图片文件 */
+    private static boolean isBackgroundImage(String name) {
+        String n = name.toLowerCase();
+        return n.endsWith(".png") || n.endsWith(".jpg") || n.endsWith(".jpeg")
+                || n.endsWith(".bmp") || n.endsWith(".gif") || n.endsWith(".webp");
+    }
+
+    /** 应用自定义背景图片（PCL 风格）：铺满内容区，等比裁切（cover），可调不透明度 */
+    private void applyCustomBackgroundImage() {
+        if (bgImageLayer == null || bgImageCanvas == null) return;
+        // 强制启用：没设置或原图已被删时，自动用 backgrounds 文件夹里的第一张
+        if (backgroundImagePath == null || !new File(backgroundImagePath).isFile()) {
+            backgroundImagePath = firstBackgroundImage();
+        }
+        if (backgroundImagePath == null) {
+            bgImageLayer.setVisible(false);
+            bgImageCanvas.setWidth(0);
+            bgImageCanvas.setHeight(0);
+            bgSourceImage = null;
+            return;
+        }
+        try {
+            // 只解码一次：拖动不透明度/模糊滑块时复用，避免反复读盘
+            if (bgSourceImage == null) {
+                bgSourceImage = new Image(new File(backgroundImagePath).toURI().toString(),
+                        1920, 1080, true, true, false);
+                if (bgSourceImage.isError()) {
+                    bgSourceImage = null;
+                    throw new Exception("图片读取失败");
+                }
+            }
+            bgImageLayer.setOpacity(Math.max(0.0, Math.min(1.0, bgImageOpacity / 100.0)));
+            bgImageLayer.setVisible(true);
+            drawBackgroundImage();
+        } catch (Exception e) {
+            System.err.println("[bg] 背景图加载失败：" + e.getMessage());
+            bgImageLayer.setVisible(false);
+        }
+    }
+
+    /** 按 cover 规则把图片画到画布：等比铺满、居中裁切，任何宽高比都不变形；
+     *  模糊开启时画布四周留出余量，并用边缘像素拉伸填满，这样模糊采样不会碰到透明区，也就不会出现白边 */
+    private void drawBackgroundImage() {
+        if (bgImageCanvas == null || bgSourceImage == null || bgImageLayer == null) return;
+        double w = bgImageLayer.getWidth();
+        double h = bgImageLayer.getHeight();
+        if (w < 1 || h < 1) return;
+        double imgW = bgSourceImage.getWidth();
+        double imgH = bgSourceImage.getHeight();
+        if (imgW < 1 || imgH < 1) return;
+        // 模糊余量：四周多画 blur*3，模糊后仍有内容可采样
+        double bleed = bgImageBlur > 0 ? bgImageBlur * 3.0 : 0;
+        double cw = w + bleed * 2;
+        double ch = h + bleed * 2;
+        bgImageCanvas.setWidth(cw);
+        bgImageCanvas.setHeight(ch);
+        bgImageCanvas.setLayoutX(-bleed);
+        bgImageCanvas.setLayoutY(-bleed);
+        bgImageCanvas.setEffect(bgImageBlur > 0 ? new GaussianBlur(bgImageBlur) : null);
+        GraphicsContext g = bgImageCanvas.getGraphicsContext2D();
+        g.clearRect(0, 0, cw, ch);
+        // cover：缩放只按可视区计算，图片本身不会被放大
+        double scale = Math.max(w / imgW, h / imgH);
+        double dw = imgW * scale;
+        double dh = imgH * scale;
+        double dx = (cw - dw) / 2;
+        double dy = (ch - dh) / 2;
+        if (bleed > 0) {
+            // 左右用最左/最右一列像素拉伸，上下用最上/最下一行拉伸（四角也一起补上）
+            g.drawImage(bgSourceImage, 0, 0, 1, imgH, 0, dy, dx, dh);
+            g.drawImage(bgSourceImage, imgW - 1, 0, 1, imgH, dx + dw, dy, cw - dx - dw, dh);
+            g.drawImage(bgSourceImage, 0, 0, imgW, 1, 0, 0, cw, dy);
+            g.drawImage(bgSourceImage, 0, imgH - 1, imgW, 1, 0, dy + dh, cw, ch - dy - dh);
+        }
+        g.drawImage(bgSourceImage, dx, dy, dw, dh);
+    }
+
+    /** 应用浅蓝背景：整片均匀淡蓝（不再做左透明→右淡蓝的渐变过渡）+ 高斯模糊；模糊强度由独立的「浅蓝背景模糊」滑块控制 */
     private void applyBgBlueFrost() {
         if (bgBlue == null) return;
-        LinearGradient g = new LinearGradient(0, 0, 1, 0, true, CycleMethod.NO_CYCLE,
-                new Stop(0.0, Color.web(theme("rightBg"), 0.0)),
-                new Stop(0.34, Color.web(theme("rightBg"), 0.0)),
-                new Stop(0.40, Color.web(theme("rightBg"), 1.0)),
-                new Stop(1.0, Color.web(theme("gradientEnd"), 1.0)));
-        BackgroundFill fill = new BackgroundFill(g, CornerRadii.EMPTY, Insets.EMPTY);
+        BackgroundFill fill = new BackgroundFill(Color.web(theme("rightBg")), CornerRadii.EMPTY, Insets.EMPTY);
         // 高斯模糊让淡蓝与左缘过渡更柔（磨砂感由模糊提供）；强度由「浅蓝背景模糊」滑块独立控制
         bgBlue.setBackground(new Background(fill));
         double r = Math.max(0.0, Math.min(16.0, bgBlueBlur / 30.0 * 16));
@@ -1683,7 +2054,8 @@ public class PlayerApp extends Application {
             closeLyricSettings();
         }
 
-        ScrollPane newWrapped = wrapInScroll(newPage);
+        // 播放页（GridPane）不挂平滑滚动：它不显示滚动条，且内层列表要自己接管滚轮
+        ScrollPane newWrapped = wrapInScroll(newPage, !(newPage instanceof GridPane));
         double w = centerStack.getWidth() > 1 ? centerStack.getWidth() : 640;
 
         // 初次（理论上不会走到，init 已放好播放页）：直接落入并淡入
@@ -1710,29 +2082,34 @@ public class PlayerApp extends Application {
         }
         csOldWrapped = oldWrapped;
 
-        KeyValue[] f0 = {
-                new KeyValue(oldWrapped.opacityProperty(), 1.0, Interpolator.EASE_BOTH),
-                new KeyValue(newWrapped.opacityProperty(), 0.0, Interpolator.EASE_BOTH),
-                new KeyValue(newWrapped.translateYProperty(), 10, Interpolator.EASE_BOTH),
-                new KeyValue(bgBlue.translateXProperty(), fromX, BLUE_SPRING),
-                new KeyValue(bgBlue.opacityProperty(), fromO, Interpolator.EASE_BOTH),
-        };
-        KeyValue[] f1 = {
-                new KeyValue(oldWrapped.opacityProperty(), 0.0, Interpolator.EASE_BOTH),
-                new KeyValue(newWrapped.opacityProperty(), 1.0, Interpolator.EASE_BOTH),
-                new KeyValue(newWrapped.translateYProperty(), 0.0, Interpolator.EASE_BOTH),
-                new KeyValue(bgBlue.translateXProperty(), toX, BLUE_SPRING),
-                new KeyValue(bgBlue.opacityProperty(), toO, Interpolator.EASE_BOTH),
-        };
+        // 各条动画错开收尾：旧页先快速退场 → 新页淡入 → 新页上浮落定 → 蓝层最后用弹性滑到位，
+        // 不再所有属性都在同一帧结束，切换过程更有层次和余韵
         Timeline tl = new Timeline(
-                new KeyFrame(Duration.ZERO, f0),
-                new KeyFrame(Duration.millis(340), f1));
+                new KeyFrame(Duration.ZERO,
+                        new KeyValue(oldWrapped.opacityProperty(), 1.0, Interpolator.EASE_BOTH),
+                        new KeyValue(newWrapped.opacityProperty(), 0.0, Interpolator.EASE_BOTH),
+                        new KeyValue(newWrapped.translateYProperty(), 18, Interpolator.EASE_BOTH),
+                        new KeyValue(bgBlue.translateXProperty(), fromX, BLUE_SPRING),
+                        new KeyValue(bgBlue.opacityProperty(), fromO, Interpolator.EASE_BOTH)),
+                new KeyFrame(Duration.millis(170),
+                        new KeyValue(oldWrapped.opacityProperty(), 0.0, Interpolator.EASE_IN)),
+                new KeyFrame(Duration.millis(290),
+                        new KeyValue(newWrapped.opacityProperty(), 1.0, Interpolator.EASE_OUT)),
+                new KeyFrame(Duration.millis(380),
+                        new KeyValue(newWrapped.translateYProperty(), 0.0, Interpolator.EASE_BOTH)),
+                new KeyFrame(Duration.millis(560),
+                        new KeyValue(bgBlue.translateXProperty(), toX, BLUE_SPRING),
+                        new KeyValue(bgBlue.opacityProperty(), toO, Interpolator.EASE_BOTH)));
         tl.setOnFinished(e -> {
             if (oldWrapped != null) centerStack.getChildren().remove(oldWrapped);
             newWrapped.setTranslateY(0);
             csOldWrapped = null;
             centerSwitchTL = null;
-            Platform.runLater(() -> updateCardBlur());
+            // 布局稳定后再对齐一次：播放页蓝层要刚好从右列起点开始
+            Platform.runLater(() -> {
+                updateCardBlur();
+                alignBgBlueToSidebar();
+            });
         });
         centerSwitchTL = tl;
         tl.play();
@@ -1741,16 +2118,197 @@ public class PlayerApp extends Application {
     /** 页面内容独立淡入（带轻微上浮），不随淡蓝层横移 */
     private void fadeInPage(Node wrapper) {
         wrapper.setOpacity(0);
-        wrapper.setTranslateY(10);
+        wrapper.setTranslateY(16);
+        // 淡入和上浮分开收尾：上浮再慢一点，落定更柔和
         Timeline in = new Timeline(
                 new KeyFrame(Duration.ZERO,
                         new KeyValue(wrapper.opacityProperty(), 0, Interpolator.EASE_OUT),
-                        new KeyValue(wrapper.translateYProperty(), 10, Interpolator.EASE_OUT)),
-                new KeyFrame(Duration.millis(220),
-                        new KeyValue(wrapper.opacityProperty(), 1.0, Interpolator.EASE_OUT),
-                        new KeyValue(wrapper.translateYProperty(), 0, Interpolator.EASE_OUT)));
+                        new KeyValue(wrapper.translateYProperty(), 16, Interpolator.EASE_BOTH)),
+                new KeyFrame(Duration.millis(260),
+                        new KeyValue(wrapper.opacityProperty(), 1.0, Interpolator.EASE_OUT)),
+                new KeyFrame(Duration.millis(380),
+                        new KeyValue(wrapper.translateYProperty(), 0, Interpolator.EASE_BOTH)));
         in.setOnFinished(e -> wrapper.setTranslateY(0));
         in.play();
+    }
+
+    // ==================== 启动动画（参考鸿蒙开机：光环聚拢 + 呼吸扩散）====================
+
+    /** 构建启动遮罩：主题色渐变底 + 图标 + 旋转光环 + 外扩呼吸圈 + 名称/扫光线 */
+    private Node buildStartupSplash() {
+        StackPane splash = new StackPane();
+        splash.setStyle("-fx-background-color: linear-gradient(to bottom, " + theme("panel") + ", "
+                + themeOr("cardHover", "panel") + ");-fx-background-radius:" + windowCornerRadius + ";");
+
+        // 图标大一点，和放大的文字成比例
+        double iconSize = 96;
+        ImageView iconView = new ImageView();
+        try (java.io.InputStream is = getClass().getResourceAsStream("/app_icon.png")) {
+            if (is != null) iconView.setImage(new Image(is));
+        } catch (Exception ignored) { }
+        iconView.setFitWidth(iconSize);
+        iconView.setFitHeight(iconSize);
+        iconView.setPreserveRatio(true);
+        Rectangle iconClip = new Rectangle(iconSize, iconSize);
+        iconClip.setArcWidth(22);
+        iconClip.setArcHeight(22);
+        iconView.setClip(iconClip);
+        iconView.setEffect(new DropShadow(20, 0, 8, Color.web(C_PRIMARY, 0.26)));
+
+        // 光环：浅色轨道 + 主题色缺口圆弧（一直旋转）
+        double ringR = 74;
+        Circle ringTrack = new Circle(ringR, Color.TRANSPARENT);
+        ringTrack.setStroke(Color.web(C_PRIMARY, 0.12));
+        ringTrack.setStrokeWidth(2.6);
+
+        Circle ringArc = new Circle(ringR, Color.TRANSPARENT);
+        ringArc.setStroke(Color.web(C_PRIMARY));
+        ringArc.setStrokeWidth(2.6);
+        ringArc.setStrokeLineCap(StrokeLineCap.ROUND);
+        double circumference = 2 * Math.PI * ringR;
+        ringArc.getStrokeDashArray().setAll(circumference * 0.22, circumference * 0.78);
+        ringArc.setRotate(-90);
+
+        // 呼吸圈：从图标处向外扩散，模拟开机"光晕"
+        Circle pulse = new Circle(ringR, Color.TRANSPARENT);
+        pulse.setStroke(Color.web(C_PRIMARY, 0.35));
+        pulse.setStrokeWidth(2);
+        pulse.setOpacity(0);
+
+        StackPane iconStack = new StackPane(pulse, ringTrack, ringArc, iconView);
+        iconStack.setMinSize(176, 176);
+        iconStack.setPrefSize(176, 176);
+        iconStack.setMaxSize(176, 176);
+
+        // 应用名：逐字浮现（鸿蒙开机那种"文字一段段亮起来"的节奏），字号放大
+        HBox nameBox = new HBox(0);
+        nameBox.setAlignment(Pos.CENTER);
+        List<Text> letters = new ArrayList<>();
+        for (char ch : "plain bmusic player".toCharArray()) {
+            Text letter = new Text(String.valueOf(ch));
+            letter.setFont(Font.font(Font.getDefault().getFamily(), FontWeight.BOLD, 22));
+            letter.setFill(themeColor("text"));
+            letter.setOpacity(0);
+            letters.add(letter);
+            nameBox.getChildren().add(letter);
+        }
+
+        // 细扫光线：一条淡底 + 一段主题色高光来回扫
+        Region line = new Region();
+        line.setMinSize(170, 3);
+        line.setPrefSize(170, 3);
+        line.setMaxSize(170, 3);
+        line.setStyle("-fx-background-color:" + rgba(C_PRIMARY, 0.12) + ";-fx-background-radius:2;");
+
+        Region sweep = new Region();
+        sweep.setMinSize(70, 3);
+        sweep.setPrefSize(70, 3);
+        sweep.setMaxSize(70, 3);
+        sweep.setStyle("-fx-background-color: linear-gradient(to right, " + rgba(C_PRIMARY, 0.0) + ", "
+                + rgba(C_PRIMARY, 0.9) + ", " + rgba(C_PRIMARY, 0.0) + ");-fx-background-radius:2;");
+        StackPane lineBox = new StackPane(line, sweep);
+        lineBox.setMinSize(170, 3);
+        lineBox.setPrefSize(170, 3);
+        lineBox.setMaxSize(170, 3);
+        Rectangle lineClip = new Rectangle(170, 3);
+        lineClip.setArcWidth(4);
+        lineClip.setArcHeight(4);
+        lineBox.setClip(lineClip);
+        StackPane.setAlignment(sweep, Pos.CENTER_LEFT);
+        sweep.setTranslateX(-85);
+
+        VBox box = new VBox(18, iconStack, nameBox, lineBox);
+        box.setAlignment(Pos.CENTER);
+        splash.getChildren().add(box);
+
+        // 循环动画统一收进列表：收尾时一起停掉，避免动画一直持有已移除的节点
+        List<Animation> anims = new ArrayList<>();
+
+        RotateTransition spin = new RotateTransition(Duration.millis(1500), ringArc);
+        spin.setByAngle(360);
+        spin.setInterpolator(Interpolator.LINEAR);
+        spin.setCycleCount(Animation.INDEFINITE);
+        spin.play();
+        anims.add(spin);
+
+        Timeline pulseTl = new Timeline(
+                new KeyFrame(Duration.ZERO,
+                        new KeyValue(pulse.scaleXProperty(), 1.0),
+                        new KeyValue(pulse.scaleYProperty(), 1.0),
+                        new KeyValue(pulse.opacityProperty(), 0.30)),
+                new KeyFrame(Duration.millis(1000),
+                        new KeyValue(pulse.scaleXProperty(), 1.42, Interpolator.EASE_OUT),
+                        new KeyValue(pulse.scaleYProperty(), 1.42, Interpolator.EASE_OUT),
+                        new KeyValue(pulse.opacityProperty(), 0.0, Interpolator.EASE_OUT)));
+        pulseTl.setCycleCount(Animation.INDEFINITE);
+        pulseTl.play();
+        anims.add(pulseTl);
+
+        Timeline sweepTl = new Timeline(
+                new KeyFrame(Duration.ZERO, new KeyValue(sweep.translateXProperty(), -85.0)),
+                new KeyFrame(Duration.millis(1100), new KeyValue(sweep.translateXProperty(), 85.0, Interpolator.EASE_BOTH)));
+        sweepTl.setCycleCount(Animation.INDEFINITE);
+        sweepTl.play();
+        anims.add(sweepTl);
+
+        // 入场：图标先淡入并缓缓撑开（更长），文字随后逐字"缩放浮现"
+        iconStack.setOpacity(0);
+        iconStack.setScaleX(0.86);
+        iconStack.setScaleY(0.86);
+        Timeline intro = new Timeline(
+                new KeyFrame(Duration.ZERO,
+                        new KeyValue(iconStack.opacityProperty(), 0),
+                        new KeyValue(iconStack.scaleXProperty(), 0.86),
+                        new KeyValue(iconStack.scaleYProperty(), 0.86)),
+                new KeyFrame(Duration.millis(700),
+                        new KeyValue(iconStack.opacityProperty(), 1.0, Interpolator.EASE_OUT),
+                        new KeyValue(iconStack.scaleXProperty(), 1.0, Interpolator.EASE_BOTH),
+                        new KeyValue(iconStack.scaleYProperty(), 1.0, Interpolator.EASE_BOTH)));
+        intro.play();
+        anims.add(intro);
+
+        // 文字逐个出现：每个字从 1.35 倍缩回正常大小并淡入（模拟鸿蒙开机的字体载入缩放），
+        // 错开 32ms、单个 620ms，整体拖到约 1.9 秒，节奏更有"呼吸感"
+        for (int i = 0; i < letters.size(); i++) {
+            Text letter = letters.get(i);
+            letter.setScaleX(1.35);
+            letter.setScaleY(1.35);
+            Timeline letterTl = new Timeline(
+                    new KeyFrame(Duration.ZERO,
+                            new KeyValue(letter.opacityProperty(), 0),
+                            new KeyValue(letter.scaleXProperty(), 1.35),
+                            new KeyValue(letter.scaleYProperty(), 1.35)),
+                    new KeyFrame(Duration.millis(380),
+                            new KeyValue(letter.opacityProperty(), 1.0, Interpolator.EASE_OUT)),
+                    new KeyFrame(Duration.millis(620),
+                            new KeyValue(letter.scaleXProperty(), 1.0, Interpolator.EASE_OUT),
+                            new KeyValue(letter.scaleYProperty(), 1.0, Interpolator.EASE_OUT)));
+            letterTl.setDelay(Duration.millis(620 + i * 32.0));
+            letterTl.play();
+            anims.add(letterTl);
+        }
+
+        splash.getProperties().put("splashAnims", anims);
+        return splash;
+    }
+
+    /** 启动动画收尾：展示约 1.9 秒后淡出并移除；动画先于网络/歌单加载结束，不挡内容出现的节奏 */
+    private void playStartupSplash(Node splash) {
+        if (splash == null) return;
+        PauseTransition hold = new PauseTransition(Duration.millis(1900));
+        hold.setOnFinished(e -> {
+            FadeTransition out = new FadeTransition(Duration.millis(300), splash);
+            out.setToValue(0);
+            out.setOnFinished(ev -> {
+                if (splash.getParent() instanceof Pane p) p.getChildren().remove(splash);
+                Object anims = splash.getProperties().get("splashAnims");
+                if (anims instanceof List<?> list) {
+                    for (Object a : list) if (a instanceof Animation an) an.stop();
+                }
+            });
+            out.play();
+        });
+        hold.play();
     }
 
     private GridPane createMainContent() {
@@ -1759,9 +2317,9 @@ public class PlayerApp extends Application {
         // 透明：固定白底由 centerWhiteBg 提供，右侧淡蓝由 bgBlue 层提供（可左右滑动）
         grid.setStyle("-fx-background-color:transparent;");
         ColumnConstraints cc1 = new ColumnConstraints();
-        cc1.setPercentWidth(36);
+        cc1.setPercentWidth(PLAYER_LEFT_COLUMN_RATIO * 100);
         ColumnConstraints cc2 = new ColumnConstraints();
-        cc2.setPercentWidth(64);
+        cc2.setPercentWidth((1 - PLAYER_LEFT_COLUMN_RATIO) * 100);
         grid.getColumnConstraints().addAll(cc1, cc2);
         RowConstraints row = new RowConstraints();
         row.setVgrow(Priority.ALWAYS);
@@ -1924,17 +2482,24 @@ public class PlayerApp extends Application {
                         "-fx-border-radius:" + coverCornerRadius + "px;" +
                         "-fx-background-radius:" + COVER_RADIUS + "px;");
 
-        // 封面灵动交互：悬停轻微放大 + 投影浮起；点击打开 B 站原视频页
+        // 封面灵动交互：悬停轻轻放大 + 投影浮起；点击打开 B 站原视频页
         coverShadow = new DropShadow(0, 0, 0, Color.rgb(25, 118, 210, 0.32));
         leftCoverFrame.setEffect(coverShadow);
         leftCoverFrame.setCursor(Cursor.HAND);
         leftCoverFrame.setOnMouseEntered(e -> {
             if (coverBreathTl != null) coverBreathTl.pause();
+            animateScale(leftCoverFrame, 1.035, 260);   // 悬停慢慢鼓起，幅度比呼吸大一点
             setCoverShadow(true);
         });
         leftCoverFrame.setOnMouseExited(e -> {
             setCoverShadow(false);
-            if (coverBreathing) startCoverBreath();
+            animateScale(leftCoverFrame, 1.0, 240);
+            // 等放大回落再继续呼吸，两段动画不抢 scale
+            PauseTransition wait = new PauseTransition(Duration.millis(240));
+            wait.setOnFinished(ev -> {
+                if (coverBreathing && !leftCoverFrame.isHover()) startCoverBreath();
+            });
+            wait.play();
         });
         leftCoverFrame.setOnMouseClicked(e -> {
             if (leftCoverBvid != null && !leftCoverBvid.isEmpty()) {
@@ -2143,6 +2708,7 @@ public class PlayerApp extends Application {
         favCount = 0;
         applyLikeVisual(false);
         applyFavVisual(false);
+        if (bvid.startsWith("local:")) return;   // 本地歌曲没有点赞/收藏，别去请求 B 站接口
         if (biliCookie == null || biliCookie.isBlank()) return;
         new Thread(() -> {
             long aid = 0;
@@ -2186,11 +2752,18 @@ public class PlayerApp extends Application {
     }
 
     private boolean queryLiked(String bvid) {
+        Boolean r = queryLikedExact(bvid);
+        return r != null && r;
+    }
+
+    /** 查询服务端点赞态：TRUE=已赞 / FALSE=未赞 / null=查询失败（网络、风控、未登录等） */
+    private Boolean queryLikedExact(String bvid) {
         try {
             String json = biliGet("https://api.bilibili.com/x/web-interface/archive/has/like?bvid=" + bvid);
+            if (extractJsonInt(json, "code") != 0) return null;
             return extractJsonInt(json, "data") == 1;
         } catch (Exception e) {
-            return false;
+            return null;
         }
     }
 
@@ -2210,31 +2783,34 @@ public class PlayerApp extends Application {
         if (likeBtn != null) likeBtn.setDisable(true);
         new Thread(() -> {
             try {
-                // 以服务端实际状态为准再取反，避免本地状态过期导致“取消不掉”
-                boolean actualLiked = queryLiked(bvid);
-                final boolean wantLike = !actualLiked;
+                // 以服务端实际状态为准再取反；查询失败时退回本地态，避免永远只发「点赞」导致取消不掉
+                Boolean serverLiked = queryLikedExact(bvid);
+                boolean baseLiked = serverLiked != null ? serverLiked : likedCurrent;
+                final boolean wantLike = !baseLiked;
                 Map<String, String> form = new LinkedHashMap<>();
                 form.put("bvid", bvid);
-                form.put("like", wantLike ? "1" : "0");
+                // B 站点赞接口取值：1=点赞，2=取消点赞（传 0 会直接返回 -400 请求错误）
+                form.put("like", wantLike ? "1" : "2");
                 form.put("csrf", csrfToken);
-                String resp = biliPostForm("https://api.bilibili.com/x/web-interface/archive/like", form);
+                // 写接口必须带视频页 Referer，用站点根会被风控拦（-352）导致点赞/取消都失败
+                String resp = biliPostForm("https://api.bilibili.com/x/web-interface/archive/like", form,
+                        "https://www.bilibili.com/video/" + bvid);
                 int code = extractJsonInt(resp, "code");
                 String msg = extractJsonStr(resp, "message");
                 System.out.println("[like] " + bvid + (wantLike ? " 点赞" : " 取消")
                         + " → code=" + code + " msg=" + msg);
-                if (code == 0) {
+                // 65006 = 重复操作：服务端状态已经和请求一致，也算成功
+                if (code == 0 || code == 65006) {
                     // 稍等片刻后重查服务端，界面一律以 B 站真实状态为准
                     Thread.sleep(600);
-                    final boolean nowLiked = queryLiked(bvid);
+                    Boolean now = queryLikedExact(bvid);
+                    final boolean nowLiked = now != null ? now : wantLike;
                     javafx.application.Platform.runLater(() -> {
                         if (likeBtn != null) likeBtn.setDisable(false);
+                        int delta = nowLiked == baseLiked ? 0 : (nowLiked ? 1 : -1);
                         likedCurrent = nowLiked;
-                        int delta = nowLiked == actualLiked ? 0 : (nowLiked ? 1 : -1);
                         likeCount = Math.max(0, likeCount + delta);
                         applyLikeVisual(nowLiked);
-                        if (nowLiked != wantLike) {
-                            showSimpleAlert("操作未生效（B 站返回状态与请求不一致），请确认登录状态");
-                        }
                     });
                 } else {
                     javafx.application.Platform.runLater(() -> {
@@ -2351,7 +2927,8 @@ public class PlayerApp extends Application {
         sp.setFitToWidth(true);
         sp.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
         sp.setStyle("-fx-background-color:transparent;-fx-background:transparent;-fx-padding:0 8;");
-        VBox.setVgrow(sp, Priority.ALWAYS);
+        StackPane spWrap = wrapWithEdgeFade(sp, C_PANEL);   // 收藏夹列表上下边缘渐隐
+        VBox.setVgrow(spWrap, Priority.ALWAYS);
 
         // 底部
         Label tip = new Label("可多选");
@@ -2379,7 +2956,7 @@ public class PlayerApp extends Application {
             applyFavSelection(aid, add, del);
         });
 
-        VBox card = new VBox(header, sp, footer);
+        VBox card = new VBox(header, spWrap, footer);
         card.setStyle("-fx-background-color:" + C_PANEL + ";-fx-background-radius:14;"
                 + "-fx-border-color:" + C_BORDER + ";-fx-border-width:1;-fx-border-radius:14;"
                 + "-fx-effect:dropshadow(gaussian,rgba(31,41,55,0.28),24,0.10,0,6);");
@@ -2535,6 +3112,11 @@ public class PlayerApp extends Application {
     }
 
     private String biliPostForm(String urlStr, Map<String, String> form) throws Exception {
+        return biliPostForm(urlStr, form, "https://www.bilibili.com/");
+    }
+
+    /** referer 可指定：写接口（点赞等）必须带来源页，否则容易被风控拦成 -352 */
+    private String biliPostForm(String urlStr, Map<String, String> form, String referer) throws Exception {
         StringBuilder body = new StringBuilder();
         for (Map.Entry<String, String> e : form.entrySet()) {
             if (body.length() > 0) body.append('&');
@@ -2549,7 +3131,8 @@ public class PlayerApp extends Application {
         conn.setDoOutput(true);
         conn.setRequestProperty("User-Agent",
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-        conn.setRequestProperty("Referer", "https://www.bilibili.com/");
+        conn.setRequestProperty("Referer",
+                (referer == null || referer.isBlank()) ? "https://www.bilibili.com/" : referer);
         conn.setRequestProperty("Origin", "https://www.bilibili.com");
         conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
         if (biliCookie != null && !biliCookie.isBlank()) conn.setRequestProperty("Cookie", biliCookie);
@@ -2627,7 +3210,7 @@ public class PlayerApp extends Application {
     }
 
     private void loadAndSetCover(String bvid) {
-        if (bvid == null || bvid.isEmpty()) {
+        if (bvid == null || bvid.isEmpty() || bvid.startsWith("local:")) {
             setCoverImage(null);
             leftCoverBvid = null;
             if (lyricView != null) lyricView.setLyric(null);
@@ -2687,6 +3270,7 @@ public class PlayerApp extends Application {
         // 未登录时接口拿不到字幕，自然跳过这一步。
         final String bvidForSub = currentBvid;
         final boolean canSubtitle = bvidForSub != null && !bvidForSub.isBlank()
+                && !bvidForSub.startsWith("local:")          // 本地歌曲没有 B 站字幕可拿
                 && biliCookie != null && !biliCookie.isBlank();
         // 切到下一首时，新歌词由 LyricView 从最底部向上缓动滚入（换歌转场在 LyricView 内处理），
         // 不再硬跳到顶部。
@@ -2803,7 +3387,7 @@ public class PlayerApp extends Application {
     }
     /** 英文歌名用 Unicode 数学粗斜体显示，中文/混合歌名用系统默认字体；编辑态一律显示逻辑文字 */
     private void applyLeftTitleFont() {
-        leftTitle.setFont(Font.font(Font.getDefault().getFamily(), FontWeight.BOLD, 20));
+        leftTitle.setFont(Font.font(Font.getDefault().getFamily(), FontWeight.BOLD, 20 * uiFontScale));
         if (isEnglishTitle(currentResolvedTitle) && !leftTitle.isFocused()) {
             // 数学粗斜体靠字形本身，字体族不影响显示，仅固定字号字重
             String shown = toMathBoldItalic(currentResolvedTitle);
@@ -3025,8 +3609,14 @@ public class PlayerApp extends Application {
         sourceScroll.setMaxHeight(SOURCE_LIST_MAX_H);
         attachSmoothVerticalScroll(sourceScroll);
         sourceScroll.setStyle("-fx-background-color: transparent;");
+        StackPane sourceWrap = wrapWithEdgeFade(sourceScroll, theme("panel"));   // 来源列表上下边缘渐隐
+        attachBackToTop(sourceWrap, sourceScroll);
+        // 高度跟随列表设置（fitLyricSettingsStage 会按主窗口高度动态改列表区高度）
+        sourceWrap.prefHeightProperty().bind(sourceScroll.prefHeightProperty());
+        sourceWrap.minHeightProperty().bind(sourceScroll.minHeightProperty());
+        sourceWrap.maxHeightProperty().bind(sourceScroll.maxHeightProperty());
         VBox sourceBody = new VBox(0);
-        sourceBody.getChildren().add(sourceScroll);
+        sourceBody.getChildren().add(sourceWrap);
         sourceCard.getChildren().add(sourceBody);
 
         // 收起/展开：箭头旋转 + 高度动画（复用 animateMaxHeight）
@@ -3045,7 +3635,7 @@ public class PlayerApp extends Application {
 
         // 导入
         VBox importCard = makeCard("");
-        Button importBtn = new Button("导入歌词文件 (.lrc / .txt)");
+        Button importBtn = new Button("导入");
         importBtn.getStyleClass().add("lyric-import");
         importBtn.setMaxWidth(Double.MAX_VALUE);
         importBtn.setCursor(Cursor.HAND);
@@ -3414,7 +4004,8 @@ public class PlayerApp extends Application {
     /**
      * 构建单个来源行（可折叠，内部按候选歌曲分组）。
      * @param cands        该来源的候选列表；每个候选是"搜索该歌名匹配到的某一首歌"的歌词
-     * @param fetchOnDemand true 表示在线未拉到，按钮变为"获取"，点击时实时联网拉取该来源的候选
+     * @param fetchOnDemand true 表示在线未拉到，右侧保留「获取」按钮，点击时实时联网拉取该来源的候选；
+     *                      已拉到候选的行不再放「展开」按钮，直接点整行展开/收起（箭头指示）
      */
     private VBox buildSourceRow(String src, String label, List<BiliUidLyricService.LyricCandidate> cands,
                                 boolean fetchOnDemand) {
@@ -3433,10 +4024,15 @@ public class PlayerApp extends Application {
         cnt.getStyleClass().add("lyric-row-cnt");
         Region sp = new Region();
         HBox.setHgrow(sp, Priority.ALWAYS);
-        Button useBtn = new Button(fetchOnDemand ? "获取" : "展开");
-        useBtn.getStyleClass().add("lyric-use");
-        useBtn.setCursor(Cursor.HAND);
-        head.getChildren().addAll(arrow, name, cnt, sp, useBtn);
+        head.getChildren().addAll(arrow, name, cnt, sp);
+        // 只有"在线获取"的行需要按钮；已拉到候选的行直接点整行展开（不再显示「展开」按钮）
+        if (fetchOnDemand) {
+            Button fetchBtn = new Button("获取");
+            fetchBtn.getStyleClass().add("lyric-use");
+            fetchBtn.setCursor(Cursor.HAND);
+            fetchBtn.setOnAction(e -> fetchSourceCandidatesAndShow(src));
+            head.getChildren().add(fetchBtn);
+        }
 
         // 内容区：每个候选一组（歌名 - 歌手 + 预览 + 各自"使用"）
         VBox content = new VBox(6);
@@ -3469,14 +4065,6 @@ public class PlayerApp extends Application {
             animateMaxHeight(content, expanded[0]);
         };
         head.setOnMouseClicked(e -> toggle.run());
-
-        if (fetchOnDemand) {
-            final String s = src;
-            useBtn.setOnAction(e -> fetchSourceCandidatesAndShow(s));
-        } else {
-            useBtn.setDisable(!has);
-            useBtn.setOnAction(e -> toggle.run());   // 有候选时按钮用于展开/收起
-        }
 
         row.getChildren().addAll(head, content);
         return row;
@@ -3635,12 +4223,15 @@ public class PlayerApp extends Application {
         playlistScroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
         playlistScroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;-fx-border-color:transparent;");
         playlistScroll.setPadding(new Insets(0));
-        VBox.setVgrow(playlistScroll, Priority.ALWAYS);
         attachSmoothVerticalScroll(playlistScroll);
+        // 列表上下边缘渐隐到右侧淡蓝底色，滚动时内容不会被硬切割
+        StackPane playlistWrap = wrapWithEdgeFade(playlistScroll, theme("rightBg"));
+        attachBackToTop(playlistWrap, playlistScroll);   // 歌单右下角「回到顶部」
+        VBox.setVgrow(playlistWrap, Priority.ALWAYS);
 
         fillPlaylistInto(listContainer, playlistScroll);
 
-        tracksBox.getChildren().add(playlistScroll);
+        tracksBox.getChildren().add(playlistWrap);
 
         // ---- 歌词层 ----
         // 复用 LyricView：它本身就是一块纯歌词画布（节点池 + 外部驱动时间），
@@ -3871,29 +4462,49 @@ public class PlayerApp extends Application {
     /** 从列表行开始播放：queue 非空时锁定该队列（搜索结果），否则按当前展示的收藏夹 */
     private void startPlaybackFromRow(FavVideo video, List<FavVideo> queue) {
         if (video == null) return;
-        currentBvid = video.bvid;
         if (queue != null) playingQueue = queue; else bindQueueFromView(video);
-        setCoverImage(null);
-        loadAndSetCover(video.bvid);
-        applyLeftTitle(video.bvid, video.title);
+        playTrack(video);
+        refreshSearchSelection();
+    }
+
+    /**
+     * 开始播放一首歌：B 站视频和本地文件（拖入歌单的）共用一套 UI 与队列逻辑。
+     * 调用前需先把 playingQueue 处理好（bindQueueFromView / bindPlayingQueue）。
+     */
+    private void playTrack(FavVideo video) {
+        if (video == null || audioPlayer == null) return;
+        currentBvid = video.bvid;
         currentFavVideo = video;
-        leftArtist.setText(video.upName == null || video.upName.isBlank() ? "未知歌手" : video.upName);
-        loadLyricForCurrent();   // 必须在 setText 之后
+        if (video.isLocal()) {
+            // 本地文件没有在线封面：清掉旧封面，其余信息全部来自文件名
+            setCoverImage(null);
+            leftCoverBvid = null;
+            foliaCoverUrl = null;
+            applyLeftTitle(video.bvid, video.title);
+            leftArtist.setText("本地音乐");
+        } else {
+            loadAndSetCover(video.bvid);
+            applyLeftTitle(video.bvid, video.title);
+            leftArtist.setText(video.upName == null || video.upName.isBlank() ? "未知歌手" : video.upName);
+        }
         leftTime.setText("0:00 / " + video.durationStr());
+        loadLyricForCurrent();   // 必须在 setText 之后
         progressSlider.setMax(1);
         progressSlider.setValue(0);
         lastKnownTotal = 0; // ★ 重置
         setPlayIcon(true);
 
         pauseOnReady = false; // 用户主动播放，取消"就绪即暂停"
-        if (audioPlayer != null) {
+        if (video.isLocal()) {
+            audioPlayer.playLocalFile(video.localFile, video.bvid);
+        } else {
             audioPlayer.playBvid(video.bvid);
         }
         if (playNavButton != null) playNavButton.getToggle().setSelected(true);
         rememberPlayback(video.bvid);
 
         refreshRightPlaylistSelection();
-        refreshSearchSelection();
+        scrollPlaylistToCurrent();
     }
 
     private HBox createBiliListRow(FavVideo video) {
@@ -3928,8 +4539,8 @@ public class PlayerApp extends Application {
                 new BorderStroke(Color.web(C_PRIMARY, 0.40), BorderStrokeStyle.SOLID, new CornerRadii(6), new BorderWidths(1))
         ));
         hoverFrame.setOpacity(0);
-        hoverFrame.setTranslateX(2);
-        hoverFrame.setTranslateY(2);
+        hoverFrame.setTranslateX(4);
+        hoverFrame.setTranslateY(4);
         hoverFrame.setMouseTransparent(true);
         cell.getChildren().add(hoverFrame);
 
@@ -3945,30 +4556,35 @@ public class PlayerApp extends Application {
         updateRowSelection(wrapper, video.bvid.equals(currentBvid));
 
         wrapper.setOnMouseEntered(e -> {
+            // 快速划过时先停掉上一段，避免两条动画同帧抢 opacity 造成闪烁
+            if (wrapper.getProperties().get("hoverTL") instanceof Timeline prev) prev.stop();
             Timeline in = new Timeline(
                     new KeyFrame(Duration.ZERO,
                             new KeyValue(hoverFrame.opacityProperty(), hoverFrame.getOpacity()),
                             new KeyValue(hoverFrame.translateXProperty(), hoverFrame.getTranslateX()),
                             new KeyValue(hoverFrame.translateYProperty(), hoverFrame.getTranslateY())),
-                    new KeyFrame(Duration.millis(90),
-                            new KeyValue(hoverFrame.opacityProperty(), 1.0),
-                            new KeyValue(hoverFrame.translateXProperty(), 0.0),
-                            new KeyValue(hoverFrame.translateYProperty(), 0.0))
+                    new KeyFrame(Duration.millis(150),
+                            new KeyValue(hoverFrame.opacityProperty(), 1.0, Interpolator.EASE_OUT),
+                            new KeyValue(hoverFrame.translateXProperty(), 0.0, Interpolator.EASE_OUT),
+                            new KeyValue(hoverFrame.translateYProperty(), 0.0, Interpolator.EASE_OUT))
             );
+            wrapper.getProperties().put("hoverTL", in);
             in.play();
         });
 
         wrapper.setOnMouseExited(e -> {
+            if (wrapper.getProperties().get("hoverTL") instanceof Timeline prev) prev.stop();
             Timeline out = new Timeline(
                     new KeyFrame(Duration.ZERO,
                             new KeyValue(hoverFrame.opacityProperty(), hoverFrame.getOpacity()),
                             new KeyValue(hoverFrame.translateXProperty(), hoverFrame.getTranslateX()),
                             new KeyValue(hoverFrame.translateYProperty(), hoverFrame.getTranslateY())),
-                    new KeyFrame(Duration.millis(160),
-                            new KeyValue(hoverFrame.opacityProperty(), 0.0),
-                            new KeyValue(hoverFrame.translateXProperty(), 2.0),
-                            new KeyValue(hoverFrame.translateYProperty(), 2.0))
+                    new KeyFrame(Duration.millis(220),
+                            new KeyValue(hoverFrame.opacityProperty(), 0.0, Interpolator.EASE_OUT),
+                            new KeyValue(hoverFrame.translateXProperty(), 4.0, Interpolator.EASE_OUT),
+                            new KeyValue(hoverFrame.translateYProperty(), 4.0, Interpolator.EASE_OUT))
             );
+            wrapper.getProperties().put("hoverTL", out);
             out.setOnFinished(ev -> hoverFrame.setOpacity(0));
             out.play();
         });
@@ -3977,10 +4593,10 @@ public class PlayerApp extends Application {
             System.out.println("[playlist] 选择视频: " + video.title + " (" + video.bvid + ")");
             startPlaybackFromRow(video, null);
 
-            wrapper.setOpacity(0.6);
+            wrapper.setOpacity(0.72);
             Timeline tl = new Timeline(
-                    new KeyFrame(Duration.ZERO, new KeyValue(wrapper.opacityProperty(), 0.6)),
-                    new KeyFrame(Duration.millis(220), new KeyValue(wrapper.opacityProperty(), 1.0, Interpolator.EASE_OUT))
+                    new KeyFrame(Duration.ZERO, new KeyValue(wrapper.opacityProperty(), 0.72)),
+                    new KeyFrame(Duration.millis(280), new KeyValue(wrapper.opacityProperty(), 1.0, Interpolator.EASE_OUT))
             );
             tl.play();
         });
@@ -4105,27 +4721,17 @@ public class PlayerApp extends Application {
 
     private void playCurrentBvid(FavVideo video) {
         if (video == null || audioPlayer == null) return;
-        currentBvid = video.bvid;
         bindPlayingQueue(video);
-        loadAndSetCover(video.bvid);
-        applyLeftTitle(video.bvid, video.title);
-        currentFavVideo = video;
-        leftArtist.setText(video.upName);
-        leftTime.setText("0:00 / " + video.durationStr());
-        loadLyricForCurrent();   // 必须在 setText 之后
-        progressSlider.setMax(1); progressSlider.setValue(0);
-        lastKnownTotal = 0; // ★ 重置
-        setPlayIcon(true);
-
-        pauseOnReady = false; // 用户主动播放，取消"就绪即暂停"
-        audioPlayer.playBvid(video.bvid);
-        rememberPlayback(video.bvid);
-
-        refreshRightPlaylistSelection();
-        scrollPlaylistToCurrent();
+        playTrack(video);
     }
 
     private List<FavVideo> getCurrentPlaylist() {
+        // 本地歌单：正在播放本地歌时，队列就是它（B 站收藏夹缓存可能还停在别的内容上）
+        if (localPlayingSongs != null && currentBvid != null && currentBvid.startsWith("local:")) {
+            for (FavVideo fv : localPlayingSongs) {
+                if (fv.bvid.equals(currentBvid)) return localPlayingSongs;
+            }
+        }
         if (lastSelectedFolder != null) {
             List<FavVideo> v = folderVideoCache.get(lastSelectedFolder);
             if (v != null && !v.isEmpty()) return v;
@@ -4168,11 +4774,11 @@ public class PlayerApp extends Application {
         }
         if (idx < 0) return;
         int next = (idx + 1) % videos.size();
-        audioPlayer.prefetchBvid(videos.get(next).bvid);
+        if (!videos.get(next).isLocal()) audioPlayer.prefetchBvid(videos.get(next).bvid);
         // 随机模式：多备一首随机候选，提高命中率（仅多一首，占用可控）
         if ("随机播放".equals(loopMode) && videos.size() > 1) {
             int r; do { r = (int) (Math.random() * videos.size()); } while (r == idx);
-            audioPlayer.prefetchBvid(videos.get(r).bvid);
+            if (!videos.get(r).isLocal()) audioPlayer.prefetchBvid(videos.get(r).bvid);
         }
     }
 
@@ -4195,10 +4801,10 @@ public class PlayerApp extends Application {
 
     /** 一首播完后的处理（由 onStopped 在"自然播完"时调用） */
     private void handlePlaybackFinished() {
-        // 单曲循环：重播当前这首
+        // 单曲循环：重播当前这首（本地歌曲也要走本地播放）
         if ("单曲循环".equals(loopMode)) {
-            if (audioPlayer != null && currentBvid != null) {
-                audioPlayer.playBvid(currentBvid);
+            if (audioPlayer != null && currentFavVideo != null) {
+                playCurrentBvid(currentFavVideo);
                 return;
             }
         }
@@ -4245,7 +4851,9 @@ public class PlayerApp extends Application {
         favContentArea.setStyle("-fx-background-color:transparent;");
         // 启动时若恢复了上次播放的收藏夹，直接落到它所在的 tab，
         // 否则停在 tab 0 会用 tab 0 的第一个收藏夹把恢复结果覆盖掉
-        int initialTab = (lastSelectedFolder != null && lastFavTab == 1) ? 1 : 0;
+        int initialTab = 0;
+        if (lastFavTab == 3) initialTab = 3;                       // 上次停在本地歌单
+        else if (lastSelectedFolder != null && lastFavTab == 1) initialTab = 1;
         switchFavTab(initialTab);
 
         root.getChildren().addAll(sidebar, favContentArea);
@@ -4260,7 +4868,7 @@ public class PlayerApp extends Application {
         sidebar.setStyle("-fx-background-color:transparent;");
         sidebar.setPadding(new Insets(16, 8, 16, 12));
 
-        String[] categories = {"创建的收藏夹", "我追的合集", "追番与追剧"};
+        String[] categories = {"创建的收藏夹", "我追的合集", "追番与追剧", "本地歌单"};
         for (int i = 0; i < categories.length; i++) {
             sidebar.getChildren().add(createFavNavItem(categories[i], i));
         }
@@ -4274,7 +4882,7 @@ public class PlayerApp extends Application {
 
     private StackPane createFavNavItem(String text, int index) {
         Label label = new Label(text);
-        label.setFont(Font.font(Font.getDefault().getFamily(), index == 0 ? FontWeight.BOLD : FontWeight.NORMAL, 13));
+        label.setFont(Font.font(Font.getDefault().getFamily(), index == 0 ? FontWeight.BOLD : FontWeight.NORMAL, 13 * uiFontScale));
         // 内联样式固定文字色，优先级高于任何 CSS，避免被意外覆盖成白色
         label.setStyle("-fx-text-fill:" + (index == 0 ? theme("selectedText") : C_TEXT) + ";");
         HBox.setHgrow(label, Priority.ALWAYS);
@@ -4296,8 +4904,9 @@ public class PlayerApp extends Application {
         row.setPadding(new Insets(0, 10, 0, 0));
 
         // 选中态的淡蓝背景：单独一层，用 opacity 做淡入淡出（原先是 setStyle 硬切，无法过渡）
+        // 底色改成「主题色轻染」：原来的 selectedBg 与侧栏淡蓝(rightBg)几乎同色，选中项看不出背景
         Region activeBg = new Region();
-        activeBg.setStyle("-fx-background-color:" + theme("selectedBg") + ";-fx-background-radius:8;");
+        activeBg.setStyle("-fx-background-color:" + rgba(C_PRIMARY, 0.16) + ";-fx-background-radius:8;");
         activeBg.setOpacity(index == 0 ? 1 : 0);
         activeBg.setMouseTransparent(true);
 
@@ -4316,17 +4925,21 @@ public class PlayerApp extends Application {
 
         cell.setOnMouseEntered(e -> {
             if (currentFavTab != index) {
+                if (cell.getProperties().get("hoverTL") instanceof Timeline prev) prev.stop();
                 Timeline in = new Timeline(
                         new KeyFrame(Duration.ZERO, new KeyValue(hoverBg.opacityProperty(), hoverBg.getOpacity())),
-                        new KeyFrame(Duration.millis(130), new KeyValue(hoverBg.opacityProperty(), 0.08, Interpolator.EASE_OUT)));
+                        new KeyFrame(Duration.millis(170), new KeyValue(hoverBg.opacityProperty(), 0.10, Interpolator.EASE_OUT)));
+                cell.getProperties().put("hoverTL", in);
                 in.play();
             }
         });
         cell.setOnMouseExited(e -> {
             if (currentFavTab != index) {
+                if (cell.getProperties().get("hoverTL") instanceof Timeline prev) prev.stop();
                 Timeline out = new Timeline(
                         new KeyFrame(Duration.ZERO, new KeyValue(hoverBg.opacityProperty(), hoverBg.getOpacity())),
-                        new KeyFrame(Duration.millis(160), new KeyValue(hoverBg.opacityProperty(), 0.0, Interpolator.EASE_OUT)));
+                        new KeyFrame(Duration.millis(240), new KeyValue(hoverBg.opacityProperty(), 0.0, Interpolator.EASE_OUT)));
+                cell.getProperties().put("hoverTL", out);
                 out.play();
             }
         });
@@ -4347,22 +4960,23 @@ public class PlayerApp extends Application {
         // 停掉上一次未播完的切换动画：快速连点时两条 Timeline 会同时写同一批属性，导致竖条抖动
         if (cell.getProperties().get("navAnim") instanceof Timeline running) running.stop();
 
-        // 淡蓝背景淡入淡出 + 竖条从中心展开/收起，两者同一条 Timeline 保证节奏一致
+        // 淡蓝背景淡入淡出 + 竖条从中心展开/收起：底色先到位，竖条稍慢一拍展开，层次更柔和
         Timeline anim = new Timeline(
                 new KeyFrame(Duration.ZERO,
                         new KeyValue(activeBg.opacityProperty(), activeBg.getOpacity()),
                         new KeyValue(leftBar.opacityProperty(), leftBar.getOpacity()),
                         new KeyValue(leftBar.scaleYProperty(), leftBar.getScaleY())),
-                new KeyFrame(Duration.millis(180),
+                new KeyFrame(Duration.millis(200),
                         new KeyValue(activeBg.opacityProperty(), active ? 1.0 : 0.0, Interpolator.EASE_OUT),
-                        new KeyValue(leftBar.opacityProperty(), active ? 1.0 : 0.0, Interpolator.EASE_OUT),
-                        new KeyValue(leftBar.scaleYProperty(), active ? 1.0 : 0.35, Interpolator.EASE_OUT)));
+                        new KeyValue(leftBar.opacityProperty(), active ? 1.0 : 0.0, Interpolator.EASE_OUT)),
+                new KeyFrame(Duration.millis(300),
+                        new KeyValue(leftBar.scaleYProperty(), active ? 1.0 : 0.35, Interpolator.EASE_BOTH)));
         cell.getProperties().put("navAnim", anim);
         anim.play();
 
         // 选中态：深蓝粗体文字 + 淡蓝底 + 左竖条区分；未选中深灰；清晰可读，不用白色
         label.setStyle("-fx-text-fill:" + (active ? theme("selectedText") : C_TEXT) + ";");
-        label.setFont(Font.font(Font.getDefault().getFamily(), active ? FontWeight.BOLD : FontWeight.NORMAL, 13));
+        label.setFont(Font.font(Font.getDefault().getFamily(), active ? FontWeight.BOLD : FontWeight.NORMAL, 13 * uiFontScale));
         if (!active) hoverBg.setOpacity(0);
     }
 
@@ -4377,6 +4991,7 @@ public class PlayerApp extends Application {
             case 0 -> createFavListPanel(false);
             case 1 -> createFavListPanel(true);
             case 2 -> createBangumiPanel();
+            case 3 -> createLocalPlaylistPanel();
             default -> createPlaceholder("未知分类");
         };
 
@@ -4385,8 +5000,8 @@ public class PlayerApp extends Application {
 
         if (favContentArea.getChildren().isEmpty()) {
             panel.setOpacity(0);
-            panel.setScaleX(0.97);
-            panel.setScaleY(0.97);
+            panel.setScaleX(0.975);
+            panel.setScaleY(0.975);
             favContentArea.getChildren().setAll(panel);
             playFavPanelIn(panel);
             return;
@@ -4398,15 +5013,15 @@ public class PlayerApp extends Application {
                         new KeyValue(old.opacityProperty(), old.getOpacity()),
                         new KeyValue(old.scaleXProperty(), old.getScaleX()),
                         new KeyValue(old.scaleYProperty(), old.getScaleY())),
-                new KeyFrame(Duration.millis(100),
+                new KeyFrame(Duration.millis(140),
                         new KeyValue(old.opacityProperty(), 0, Interpolator.EASE_OUT),
-                        new KeyValue(old.scaleXProperty(), 0.97, Interpolator.EASE_OUT),
-                        new KeyValue(old.scaleYProperty(), 0.97, Interpolator.EASE_OUT)));
+                        new KeyValue(old.scaleXProperty(), 0.975, Interpolator.EASE_OUT),
+                        new KeyValue(old.scaleYProperty(), 0.975, Interpolator.EASE_OUT)));
         out.setOnFinished(e -> {
             if (switchToken != favSwitchToken) return;
             panel.setOpacity(0);
-            panel.setScaleX(0.97);
-            panel.setScaleY(0.97);
+            panel.setScaleX(0.975);
+            panel.setScaleY(0.975);
             favContentArea.getChildren().setAll(panel);
             playFavPanelIn(panel);
         });
@@ -4414,15 +5029,22 @@ public class PlayerApp extends Application {
     }
 
     private void playFavPanelIn(Node panel) {
+        // 载入慢一点：淡入 / 上浮 / 放大分开收尾，面板像"缓缓铺开"，不再 180ms 一下子弹出来
+        panel.setTranslateY(12);
         Timeline in = new Timeline(
                 new KeyFrame(Duration.ZERO,
                         new KeyValue(panel.opacityProperty(), 0, Interpolator.EASE_OUT),
-                        new KeyValue(panel.scaleXProperty(), 0.97, Interpolator.EASE_OUT),
-                        new KeyValue(panel.scaleYProperty(), 0.97, Interpolator.EASE_OUT)),
-                new KeyFrame(Duration.millis(180),
-                        new KeyValue(panel.opacityProperty(), 1.0, Interpolator.EASE_OUT),
-                        new KeyValue(panel.scaleXProperty(), 1.0, Interpolator.EASE_OUT),
-                        new KeyValue(panel.scaleYProperty(), 1.0, Interpolator.EASE_OUT)));
+                        new KeyValue(panel.scaleXProperty(), 0.975, Interpolator.EASE_BOTH),
+                        new KeyValue(panel.scaleYProperty(), 0.975, Interpolator.EASE_BOTH),
+                        new KeyValue(panel.translateYProperty(), 12, Interpolator.EASE_BOTH)),
+                new KeyFrame(Duration.millis(300),
+                        new KeyValue(panel.opacityProperty(), 1.0, Interpolator.EASE_OUT)),
+                new KeyFrame(Duration.millis(400),
+                        new KeyValue(panel.translateYProperty(), 0.0, Interpolator.EASE_OUT)),
+                new KeyFrame(Duration.millis(520),
+                        new KeyValue(panel.scaleXProperty(), 1.0, Interpolator.EASE_BOTH),
+                        new KeyValue(panel.scaleYProperty(), 1.0, Interpolator.EASE_BOTH)));
+        in.setOnFinished(e -> panel.setTranslateY(0));
         in.play();
     }
 
@@ -4457,14 +5079,16 @@ public class PlayerApp extends Application {
         scroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;-fx-border-color:transparent;");
         // 下沿不留白：列表内容一直延申到卡片边缘（上/左/右仍留 10px 内边距）
         scroll.setPadding(new Insets(10, 10, 0, 10));
-        VBox.setVgrow(scroll, Priority.ALWAYS);
         attachSmoothVerticalScroll(scroll);
+        StackPane videoListWrap = wrapWithEdgeFade(scroll, theme("panel"));   // 视频列表上下边缘渐隐
+        attachBackToTop(videoListWrap, scroll);
+        VBox.setVgrow(videoListWrap, Priority.ALWAYS);
 
         VBox card = new VBox(10);
         card.setPadding(new Insets(12));
         card.setStyle("-fx-background-color:-card-bg;-fx-background-radius:8;-fx-border-color:" + C_BORDER + ";-fx-border-width:1;-fx-border-radius:8;");
         card.setAlignment(Pos.TOP_CENTER);
-        card.getChildren().addAll(folderCombo, scroll);
+        card.getChildren().addAll(folderCombo, videoListWrap);
         VBox.setVgrow(card, Priority.ALWAYS);
         page.setCenter(card);
         page.setPadding(new Insets(12));
@@ -4578,14 +5202,15 @@ public class PlayerApp extends Application {
         scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
         scroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;-fx-border-color:transparent;");
         scroll.setPadding(new Insets(6, 10, 10, 10));
-        VBox.setVgrow(scroll, Priority.ALWAYS);
         attachSmoothVerticalScroll(scroll);
+        StackPane cardsWrap = wrapWithEdgeFade(scroll, theme("panel"));   // 番剧卡片列表上下边缘渐隐
+        attachBackToTop(cardsWrap, scroll);
 
         HBox top = new HBox(10, filterCombo);
         top.setPadding(new Insets(0, 0, 6, 0));
 
-        VBox body = new VBox(0, top, scroll);
-        VBox.setVgrow(scroll, Priority.ALWAYS);
+        VBox body = new VBox(0, top, cardsWrap);
+        VBox.setVgrow(cardsWrap, Priority.ALWAYS);
         page.setCenter(body);
         page.setPadding(new Insets(14, 12, 12, 12));
 
@@ -4720,11 +5345,12 @@ public class PlayerApp extends Application {
         scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
         scroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;-fx-border-color:transparent;");
         scroll.setPadding(new Insets(10));
-        VBox.setVgrow(scroll, Priority.ALWAYS);
         attachSmoothVerticalScroll(scroll);
+        StackPane epWrap = wrapWithEdgeFade(scroll, theme("panel"));   // 剧集列表上下边缘渐隐
+        attachBackToTop(epWrap, scroll);
 
-        VBox body = new VBox(0, top, scroll);
-        VBox.setVgrow(scroll, Priority.ALWAYS);
+        VBox body = new VBox(0, top, epWrap);
+        VBox.setVgrow(epWrap, Priority.ALWAYS);
         page.setCenter(body);
         page.setPadding(new Insets(12));
 
@@ -4764,6 +5390,527 @@ public class PlayerApp extends Application {
         for (int i = 0; i < eps.size(); i++) {
             container.getChildren().add(createFavVideoRow(eps.get(i), i, eps));
         }
+    }
+
+    // ==================== 本地歌单（拖入创建 / 只改本地） ====================
+
+    /** 歌单页「本地歌单」面板：下拉选歌单 + 可编辑歌曲列表 */
+    private BorderPane createLocalPlaylistPanel() {
+        BorderPane page = new BorderPane();
+        page.setStyle("-fx-background-color:transparent;");
+        page.setPadding(new Insets(12));
+
+        String plainBtnStyle = "-fx-background-color:" + C_BTN_BG + ";-fx-text-fill:" + C_PRIMARY
+                + ";-fx-background-radius:6;-fx-padding:6 14;";
+
+        localPlaylistCombo = new ComboBox<>();
+        localPlaylistCombo.setPrefHeight(30);
+        localPlaylistCombo.setMaxWidth(Double.MAX_VALUE);
+        localPlaylistCombo.getStyleClass().add("pcl-combo");
+        localPlaylistCombo.setPromptText("选择本地歌单...");
+        bindPopupFade(localPlaylistCombo);
+        bindComboHoverScale(localPlaylistCombo);
+        HBox.setHgrow(localPlaylistCombo, Priority.ALWAYS);
+
+        Button newBtn = new Button("新建");
+        Button renameBtn = new Button("重命名");
+        Button delBtn = new Button("删除歌单");
+        for (Button b : new Button[]{newBtn, renameBtn, delBtn}) {
+            b.setStyle(plainBtnStyle);
+            attachButtonFx(b);
+        }
+        HBox top = new HBox(8, localPlaylistCombo, newBtn, renameBtn, delBtn);
+        top.setAlignment(Pos.CENTER_LEFT);
+
+        localRowsBox = new VBox(4);
+        localRowsBox.setAlignment(Pos.TOP_CENTER);
+        ScrollPane scroll = new ScrollPane(localRowsBox);
+        scroll.setFitToWidth(true);
+        scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        scroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;-fx-border-color:transparent;");
+        scroll.setPadding(new Insets(10, 10, 0, 10));
+        attachSmoothVerticalScroll(scroll);
+        StackPane listWrap = wrapWithEdgeFade(scroll, theme("panel"));
+        attachBackToTop(listWrap, scroll);
+        VBox.setVgrow(listWrap, Priority.ALWAYS);
+
+        localStatusLabel = new Label();
+        localStatusLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:12px;");
+        localStatusLabel.setWrapText(true);
+
+        VBox card = new VBox(8, listWrap, localStatusLabel);
+        card.setPadding(new Insets(12));
+        card.setStyle("-fx-background-color:-card-bg;-fx-background-radius:8;-fx-border-color:" + C_BORDER
+                + ";-fx-border-width:1;-fx-border-radius:8;");
+        VBox.setVgrow(card, Priority.ALWAYS);
+        DropShadow ds = new DropShadow();
+        ds.setRadius(8);
+        ds.setSpread(0);
+        ds.setColor(Color.rgb(0, 0, 0, 0.04));
+        ds.setOffsetY(2);
+        card.setEffect(ds);
+
+        VBox body = new VBox(8, top, card);
+        VBox.setVgrow(card, Priority.ALWAYS);
+        page.setCenter(body);
+
+        localPlaylistCombo.getSelectionModel().selectedItemProperty().addListener((o, ov, nv) -> {
+            if (localComboSync || nv == null) return;
+            lastLocalPlaylist = nv;
+            lastFavTab = 3;
+            renderLocalPlaylist();
+        });
+        newBtn.setOnAction(e -> newLocalPlaylist());
+        renameBtn.setOnAction(e -> renameLocalPlaylist());
+        delBtn.setOnAction(e -> deleteLocalPlaylist());
+
+        refreshLocalCombo();
+        renderLocalPlaylist();
+        return page;
+    }
+
+    /** 重建本地歌单下拉并选中当前歌单 */
+    private void refreshLocalCombo() {
+        ComboBox<LocalPlaylist> cb = localPlaylistCombo;
+        if (cb == null) return;
+        int idx = lastLocalPlaylist == null ? -1 : localPlaylists.indexOf(lastLocalPlaylist);
+        localComboSync = true;
+        cb.getItems().setAll(localPlaylists);
+        if (localPlaylists.isEmpty()) {
+            lastLocalPlaylist = null;
+            cb.getSelectionModel().clearSelection();
+        } else {
+            if (idx < 0 || idx >= localPlaylists.size()) idx = 0;
+            cb.getSelectionModel().select(idx);
+            lastLocalPlaylist = localPlaylists.get(idx);
+        }
+        localComboSync = false;
+    }
+
+    /** 渲染当前本地歌单的歌曲列表 */
+    private void renderLocalPlaylist() {
+        if (localRowsBox == null) return;
+        localRowsBox.getChildren().clear();
+        LocalPlaylist pl = lastLocalPlaylist;
+        Label hint;
+        if (pl == null) {
+            hint = new Label(localPlaylists.isEmpty()
+                    ? "还没有本地歌单：把音乐文件夹拖进窗口，会自动新建歌单并加入其中的歌曲"
+                    : "在上方选择一个歌单");
+        } else if (pl.songs.isEmpty()) {
+            hint = new Label("「" + pl.name + "」还是空的：把歌曲或文件夹拖进窗口即可加入");
+        } else {
+            hint = null;
+        }
+        if (hint != null) {
+            hint.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:13px;");
+            hint.setWrapText(true);
+            hint.setPadding(new Insets(24, 12, 12, 12));
+            localRowsBox.getChildren().add(hint);
+            return;
+        }
+        for (int i = 0; i < pl.songs.size(); i++) {
+            localRowsBox.getChildren().add(createLocalSongRow(pl, i));
+        }
+    }
+
+    /** 本地歌单里的一行：序号 + 标题 + 时长 + 上移/下移/移除 */
+    private HBox createLocalSongRow(LocalPlaylist pl, int index) {
+        FavVideo v = pl.songs.get(index);
+        boolean missing = v.localFile == null || !v.localFile.exists();
+
+        Label num = new Label(String.valueOf(index + 1));
+        num.setMinWidth(20);
+        num.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:12px;");
+
+        Label title = new Label(v.title);
+        title.setStyle("-fx-text-fill:" + (missing ? C_SUB : C_TEXT) + ";-fx-font-size:13px;");
+        title.setMaxWidth(Double.MAX_VALUE);
+        title.setEllipsisString("...");
+        Label sub = new Label(missing ? "文件不存在" : v.durationStr());
+        sub.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        VBox info = new VBox(2, title, sub);
+        HBox.setHgrow(info, Priority.ALWAYS);
+
+        String miniStyle = "-fx-background-color:transparent;-fx-text-fill:" + C_SUB
+                + ";-fx-font-size:11px;-fx-padding:2 6;-fx-cursor:hand;";
+        Button up = new Button("↑");
+        Button down = new Button("↓");
+        Button remove = new Button("移除");
+        for (Button b : new Button[]{up, down, remove}) b.setStyle(miniStyle);
+        up.setDisable(index == 0);
+        down.setDisable(index >= pl.songs.size() - 1);
+        up.setOnAction(e -> moveLocalSong(index, -1));
+        down.setOnAction(e -> moveLocalSong(index, 1));
+        remove.setOnAction(e -> removeLocalSong(index));
+
+        HBox row = new HBox(8, num, info, up, down, remove);
+        row.setAlignment(Pos.CENTER_LEFT);
+        row.setPadding(new Insets(6, 10, 6, 10));
+        row.setStyle("-fx-background-color:-card-bg;-fx-background-radius:6;-fx-cursor:hand;");
+        row.setOnMouseEntered(e -> {
+            if (!row.isHover()) return;
+            row.setStyle("-fx-background-color:" + rgba(C_PRIMARY, 0.08) + ";-fx-background-radius:6;-fx-cursor:hand;");
+        });
+        row.setOnMouseExited(e -> row.setStyle("-fx-background-color:-card-bg;-fx-background-radius:6;-fx-cursor:hand;"));
+        row.setOnMouseClicked(e -> {
+            if (isButtonEvent(e.getTarget(), row)) return;
+            playLocalSong(pl, index);
+        });
+        return row;
+    }
+
+    /** 点击事件是否来自行内按钮（按钮自己处理，别再触发播放） */
+    private static boolean isButtonEvent(Object target, Node row) {
+        Node n = target instanceof Node ? (Node) target : null;
+        while (n != null && n != row) {
+            if (n instanceof Button) return true;
+            n = n.getParent();
+        }
+        return false;
+    }
+
+    /** 播放本地歌单里的某一首：锁定该歌单为播放队列，并同步播放页右侧列表 */
+    private void playLocalSong(LocalPlaylist pl, int index) {
+        if (pl == null || index < 0 || index >= pl.songs.size()) return;
+        FavVideo v = pl.songs.get(index);
+        if (v.localFile == null || !v.localFile.exists()) {
+            setLocalStatus("文件不存在：" + (v.localFile == null ? "" : v.localFile.getAbsolutePath()));
+            return;
+        }
+        playingQueue = pl.songs;
+        localPlayingSongs = pl.songs;
+        syncedVideos = pl.songs;
+        syncedFolderTitle = pl.name;
+        playTrack(v);
+        // 必须等 currentBvid 变成 local: 之后再填右侧列表，否则 getCurrentPlaylist() 还会返回收藏夹
+        if (listContainer != null && playlistScroll != null) {
+            fillPlaylistInto(listContainer, playlistScroll);
+            refreshRightPlaylistSelection();
+            scrollPlaylistToCurrent();
+        }
+        setLocalStatus("正在播放：" + v.title);
+        if (mainContentCache == null) mainContentCache = createMainContent();
+        switchPage(mainContentCache);
+    }
+
+    private void moveLocalSong(int index, int delta) {
+        LocalPlaylist pl = lastLocalPlaylist;
+        if (pl == null || index < 0 || index >= pl.songs.size()) return;
+        int j = index + delta;
+        if (j < 0 || j >= pl.songs.size()) return;
+        Collections.swap(pl.songs, index, j);
+        saveLocalPlaylists();
+        renderLocalPlaylist();
+        setLocalStatus(delta < 0 ? "已上移" : "已下移");
+    }
+
+    private void removeLocalSong(int index) {
+        LocalPlaylist pl = lastLocalPlaylist;
+        if (pl == null || index < 0 || index >= pl.songs.size()) return;
+        String title = pl.songs.remove(index).title;
+        saveLocalPlaylists();
+        renderLocalPlaylist();
+        refreshLocalCombo();   // 下拉里的数量要跟着变
+        setLocalStatus("已从歌单移除「" + title + "」（磁盘文件没有删除）");
+    }
+
+    private void newLocalPlaylist() {
+        String name = askPlaylistName("新建本地歌单", "新歌单");
+        if (name == null) return;
+        LocalPlaylist pl = new LocalPlaylist(uniqueLocalPlaylistName(name));
+        localPlaylists.add(pl);
+        lastLocalPlaylist = pl;
+        saveLocalPlaylists();
+        refreshLocalCombo();
+        renderLocalPlaylist();
+        setLocalStatus("已新建歌单「" + pl.name + "」，把歌曲拖进窗口即可加入");
+    }
+
+    private void renameLocalPlaylist() {
+        LocalPlaylist pl = lastLocalPlaylist;
+        if (pl == null) {
+            setLocalStatus("先选择一个本地歌单");
+            return;
+        }
+        String oldName = pl.name;
+        String name = askPlaylistName("重命名歌单", oldName);
+        if (name == null || name.equals(oldName)) return;
+        pl.name = uniqueLocalPlaylistName(name);
+        // 播放页右侧标题跟着改（正在播这个歌单的话）
+        if (oldName.equals(syncedFolderTitle)) syncedFolderTitle = pl.name;
+        saveLocalPlaylists();
+        refreshLocalCombo();
+        renderLocalPlaylist();
+        setLocalStatus("已重命名为「" + pl.name + "」");
+    }
+
+    private void deleteLocalPlaylist() {
+        LocalPlaylist pl = lastLocalPlaylist;
+        if (pl == null) {
+            setLocalStatus("先选择一个本地歌单");
+            return;
+        }
+        ButtonType del = new ButtonType("删除歌单", ButtonBar.ButtonData.OK_DONE);
+        Alert a = new Alert(Alert.AlertType.CONFIRMATION,
+                "只删除本地的歌单记录，磁盘上的音频文件不会被删除。", del, ButtonType.CANCEL);
+        a.initOwner(primaryStage);
+        a.setTitle("删除歌单");
+        a.setHeaderText("确定删除「" + pl.name + "」？");
+        if (a.showAndWait().orElse(ButtonType.CANCEL) != del) return;
+
+        localPlaylists.remove(pl);
+        if (playingQueue == pl.songs) playingQueue = null;
+        if (localPlayingSongs == pl.songs) localPlayingSongs = null;
+        lastLocalPlaylist = localPlaylists.isEmpty() ? null : localPlaylists.get(0);
+        saveLocalPlaylists();
+        refreshLocalCombo();
+        renderLocalPlaylist();
+        setLocalStatus("已删除歌单「" + pl.name + "」");
+    }
+
+    private String askPlaylistName(String title, String initial) {
+        TextInputDialog d = new TextInputDialog(initial == null ? "" : initial);
+        d.initOwner(primaryStage);
+        d.setTitle(title);
+        d.setHeaderText(null);
+        d.setContentText("歌单名称：");
+        String name = d.showAndWait().map(String::trim).orElse(null);
+        if (name == null || name.isEmpty()) return null;
+        return name.length() > 40 ? name.substring(0, 40) : name;
+    }
+
+    private void setLocalStatus(String text) {
+        if (localStatusLabel != null) localStatusLabel.setText(text == null ? "" : text);
+    }
+
+    private String uniqueLocalPlaylistName(String base) {
+        String b = (base == null || base.isBlank()) ? "本地歌单" : base.trim();
+        String name = b;
+        int i = 2;
+        while (true) {
+            boolean used = false;
+            for (LocalPlaylist p : localPlaylists) {
+                if (p.name.equals(name)) { used = true; break; }
+            }
+            if (!used) return name;
+            name = b + " (" + (i++) + ")";
+        }
+    }
+
+    // ---------- 本地歌单持久化 ----------
+
+    private void saveLocalPlaylists() {
+        try {
+            Path p = Paths.get(LOCAL_PLAYLIST_FILE);
+            if (p.getParent() != null) Files.createDirectories(p.getParent());
+            List<String> lines = new ArrayList<>();
+            for (LocalPlaylist pl : localPlaylists) {
+                lines.add("P\t" + pl.name.replace('\t', ' '));
+                for (FavVideo v : pl.songs) {
+                    if (v.localFile != null) lines.add("S\t" + v.localFile.getAbsolutePath());
+                }
+            }
+            Files.write(p, lines, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            System.out.println("[local] 保存本地歌单失败: " + e.getMessage());
+        }
+    }
+
+    private void loadLocalPlaylists() {
+        localPlaylists.clear();
+        try {
+            Path p = Paths.get(LOCAL_PLAYLIST_FILE);
+            if (!Files.isRegularFile(p)) return;
+            LocalPlaylist cur = null;
+            for (String line : Files.readAllLines(p, StandardCharsets.UTF_8)) {
+                if (line.startsWith("P\t")) {
+                    cur = new LocalPlaylist(line.substring(2).trim());
+                    localPlaylists.add(cur);
+                } else if (line.startsWith("S\t") && cur != null) {
+                    String path = line.substring(2).trim();
+                    if (!path.isEmpty()) cur.songs.add(FavVideo.local(new File(path)));
+                }
+            }
+            System.out.println("[local] 已加载 " + localPlaylists.size() + " 个本地歌单");
+        } catch (Exception e) {
+            System.out.println("[local] 读取本地歌单失败: " + e.getMessage());
+        }
+    }
+
+    /** 按 local: key 在所有本地歌单里找这首歌（启动恢复用） */
+    private FavVideo findLocalSong(String key) {
+        if (key == null) return null;
+        for (LocalPlaylist pl : localPlaylists) {
+            for (FavVideo v : pl.songs) {
+                if (key.equals(v.bvid)) return v;
+            }
+        }
+        return null;
+    }
+
+    private LocalPlaylist localPlaylistOf(FavVideo song) {
+        if (song == null) return null;
+        for (LocalPlaylist pl : localPlaylists) {
+            if (pl.songs.contains(song)) return pl;
+        }
+        return null;
+    }
+
+    // ---------- 拖入文件夹 / 歌曲 ----------
+
+    /**
+     * 处理拖入的文件：文件夹各自新建一个本地歌单（递归找音频），
+     * 零散歌曲加入当前本地歌单（没有就新建）。只写本地记录，不动 B 站。
+     *
+     * @return 是否有内容被导入
+     */
+    private boolean importDroppedFiles(List<File> files) {
+        if (files == null || files.isEmpty()) return false;
+        List<File> audioFiles = new ArrayList<>();
+        List<File> dirs = new ArrayList<>();
+        for (File f : files) {
+            if (f.isDirectory()) dirs.add(f);
+            else if (isAudioFile(f)) audioFiles.add(f);
+        }
+        if (dirs.isEmpty() && audioFiles.isEmpty()) return false;
+
+        int added = 0;
+        LocalPlaylist target = null;
+        // 文件夹：一个文件夹 = 一个歌单，名字取文件夹名
+        for (File dir : dirs) {
+            List<File> found = scanAudioFiles(dir, 0);
+            if (found.isEmpty()) continue;
+            LocalPlaylist pl = new LocalPlaylist(uniqueLocalPlaylistName(dir.getName()));
+            for (File f : found) pl.songs.add(FavVideo.local(f));
+            localPlaylists.add(pl);
+            target = pl;
+            added += found.size();
+        }
+        // 零散歌曲：加入当前歌单；没有当前歌单就新建一个
+        if (!audioFiles.isEmpty()) {
+            if (target == null) target = lastLocalPlaylist;
+            if (target == null) {
+                target = new LocalPlaylist(uniqueLocalPlaylistName("导入的歌单"));
+                localPlaylists.add(target);
+            }
+            added += addSongsToLocalPlaylist(target, audioFiles);
+        }
+        if (target == null || added == 0) {
+            setLocalStatus("没有找到可导入的音频文件");
+            return false;
+        }
+        saveLocalPlaylists();
+        lastLocalPlaylist = target;
+        showLocalAfterDrop();
+        setLocalStatus("已导入 " + added + " 首到「" + target.name + "」");
+        return true;
+    }
+
+    private int addSongsToLocalPlaylist(LocalPlaylist pl, List<File> files) {
+        Set<String> have = new HashSet<>();
+        for (FavVideo v : pl.songs) {
+            if (v.localFile != null) have.add(v.localFile.getAbsolutePath().toLowerCase(java.util.Locale.ROOT));
+        }
+        int n = 0;
+        for (File f : files) {
+            String key = f.getAbsolutePath().toLowerCase(java.util.Locale.ROOT);
+            if (!have.add(key)) continue;   // 同一文件不重复加
+            pl.songs.add(FavVideo.local(f));
+            n++;
+        }
+        return n;
+    }
+
+    /** 拖入完成后把界面切到本地歌单分类并选中目标歌单 */
+    private void showLocalAfterDrop() {
+        lastFavTab = 3;
+        if (favContentArea != null && favContentArea.getScene() != null) {
+            if (currentFavTab == 3) {
+                refreshLocalCombo();
+                renderLocalPlaylist();
+            } else {
+                switchFavTab(3);
+            }
+            return;
+        }
+        if (navButtons.size() > 1) navButtons.get(1).getToggle().setSelected(true);
+    }
+
+    private static boolean hasImportableAudio(List<File> files) {
+        if (files == null) return false;
+        for (File f : files) {
+            if (f.isDirectory() || isAudioFile(f)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isAudioFile(File f) {
+        if (f == null || !f.isFile()) return false;
+        String n = f.getName().toLowerCase(java.util.Locale.ROOT);
+        return n.endsWith(".mp3") || n.endsWith(".wav") || n.endsWith(".flac") || n.endsWith(".m4a")
+                || n.endsWith(".aac") || n.endsWith(".ogg") || n.endsWith(".opus")
+                || n.endsWith(".wma") || n.endsWith(".aiff") || n.endsWith(".aif") || n.endsWith(".ape");
+    }
+
+    /** 递归扫描文件夹里的音频（最多 3 层，按文件名排序，避免专辑目录顺序乱） */
+    private List<File> scanAudioFiles(File dir, int depth) {
+        List<File> out = new ArrayList<>();
+        File[] fs = dir.listFiles();
+        if (fs == null) return out;
+        Arrays.sort(fs, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+        for (File f : fs) {
+            if (f.isDirectory()) {
+                if (depth < 3) out.addAll(scanAudioFiles(f, depth + 1));
+            } else if (isAudioFile(f)) {
+                out.add(f);
+            }
+        }
+        return out;
+    }
+
+    /** 拖入音频时的全窗提示层 */
+    private StackPane buildDropOverlay() {
+        Region dim = new Region();
+        dim.setStyle("-fx-background-color:" + rgba(C_PRIMARY, 0.14)
+                + ";-fx-background-radius:" + windowCornerRadius + ";");
+        Label t1 = new Label("松开鼠标导入本地");
+        t1.setStyle("-fx-text-fill:white;-fx-font-size:16px;-fx-font-weight:bold;");
+        Label t2 = new Label("文件夹 → 自动新建本地歌单　·　歌曲 → 加入当前歌单（只改本地）");
+        t2.setStyle("-fx-text-fill:white;-fx-font-size:12px;");
+        VBox card = new VBox(6, t1, t2);
+        card.setAlignment(Pos.CENTER);
+        card.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
+        card.setPadding(new Insets(18, 26, 18, 26));
+        card.setStyle("-fx-background-color:" + rgba(C_TEXT, 0.84) + ";-fx-background-radius:12;");
+        StackPane overlay = new StackPane(dim, card);
+        overlay.setVisible(false);
+        overlay.setMouseTransparent(true);
+        overlay.setPickOnBounds(false);
+        return overlay;
+    }
+
+    private void showDropOverlay(boolean show) {
+        if (dropOverlay == null) return;
+        dropOverlay.setVisible(show);
+        dropOverlay.setOpacity(show ? 1 : 0);
+    }
+
+    private void handleAudioDragOver(DragEvent e) {
+        if (!e.getDragboard().hasFiles() || !hasImportableAudio(e.getDragboard().getFiles())) return;
+        e.acceptTransferModes(TransferMode.COPY);
+        showDropOverlay(true);
+        e.consume();
+    }
+
+    private void handleAudioDrop(DragEvent e) {
+        showDropOverlay(false);
+        Dragboard db = e.getDragboard();
+        // 字体等其它文件不动它（设置页有各自的拖放处理）
+        if (!db.hasFiles() || !hasImportableAudio(db.getFiles())) return;
+        boolean ok = importDroppedFiles(db.getFiles());
+        e.setDropCompleted(ok);
+        e.consume();
     }
 
     /**
@@ -4863,19 +6010,20 @@ public class PlayerApp extends Application {
      *
      * <p>orderInBatch 是本批次内的序号（不是全局行号），所以无论是渐进加载到的每一页、
      * 还是滚到底补的一批，动画都从头错落，不会出现"最后几行等半天才出现"。
-     * 延迟封顶 120ms，配合 200ms 时长，整批最慢 320ms 就位，不拖沓。
+     * 延迟封顶 260ms，配合 360ms 时长；整体节奏放慢，行像"浮上来"而不是一下冒出来。
      */
     private void animateNodeIn(Node node, int orderInBatch) {
         node.setOpacity(0);
-        node.setTranslateY(6);
+        node.setTranslateY(14);
         Timeline tl = new Timeline(
                 new KeyFrame(Duration.ZERO,
                         new KeyValue(node.opacityProperty(), 0),
-                        new KeyValue(node.translateYProperty(), 6)),
-                new KeyFrame(Duration.millis(200),
-                        new KeyValue(node.opacityProperty(), 1.0, Interpolator.EASE_OUT),
-                        new KeyValue(node.translateYProperty(), 0.0, Interpolator.EASE_OUT)));
-        tl.setDelay(Duration.millis(Math.min(orderInBatch * 18.0, 120.0)));
+                        new KeyValue(node.translateYProperty(), 14)),
+                new KeyFrame(Duration.millis(240),
+                        new KeyValue(node.opacityProperty(), 1.0, Interpolator.EASE_OUT)),
+                new KeyFrame(Duration.millis(360),
+                        new KeyValue(node.translateYProperty(), 0.0, Interpolator.EASE_BOTH)));
+        tl.setDelay(Duration.millis(Math.min(orderInBatch * 26.0, 260.0)));
         tl.play();
     }
 
@@ -5024,9 +6172,9 @@ public class PlayerApp extends Application {
                 new KeyFrame(Duration.ZERO,
                         new KeyValue(container.opacityProperty(), container.getOpacity()),
                         new KeyValue(container.translateYProperty(), container.getTranslateY())),
-                new KeyFrame(Duration.millis(120),
+                new KeyFrame(Duration.millis(200),
                         new KeyValue(container.opacityProperty(), 0, Interpolator.EASE_OUT),
-                        new KeyValue(container.translateYProperty(), -4, Interpolator.EASE_OUT)));
+                        new KeyValue(container.translateYProperty(), -8, Interpolator.EASE_OUT)));
         favListFadeOut.setOnFinished(e -> {
             // 必须先恢复容器自身可见性：新行各自 opacity 0→1，嵌在透明容器里就看不见了
             container.setOpacity(1);
@@ -5122,7 +6270,7 @@ public class PlayerApp extends Application {
 
         Region sp = new Region();
         HBox.setHgrow(sp, Priority.ALWAYS);
-        Label bvidLbl = new Label(video.bvid);
+        Label bvidLbl = new Label(video.isLocal() ? "本地" : video.bvid);
         bvidLbl.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
         row.getChildren().addAll(playIcon, info, sp, bvidLbl);
 
@@ -5145,8 +6293,8 @@ public class PlayerApp extends Application {
         hoverFrame.setBackground(new Background(new BackgroundFill(Color.web(C_PRIMARY, 0.10), new CornerRadii(6), Insets.EMPTY)));
         hoverFrame.setBorder(new Border(new BorderStroke(Color.web(C_PRIMARY, 0.40), BorderStrokeStyle.SOLID, new CornerRadii(6), new BorderWidths(1))));
         hoverFrame.setOpacity(0);
-        hoverFrame.setTranslateX(2);
-        hoverFrame.setTranslateY(2);
+        hoverFrame.setTranslateX(4);
+        hoverFrame.setTranslateY(4);
         hoverFrame.setMouseTransparent(true);
 
         cell.getChildren().add(indicator);
@@ -5156,46 +6304,33 @@ public class PlayerApp extends Application {
         HBox.setHgrow(cell, Priority.ALWAYS);
         wrapper.setAlignment(Pos.CENTER_LEFT);
 
-        // hover 反馈只用 hoverFrame 的淡入淡出（已有 90ms/160ms 过渡）。
+        // hover 反馈只用 hoverFrame 的淡入淡出（进出 150ms / 220ms 缓动）。
         // 原来这里还叠了一次 row.setStyle 背景硬切；且退出时无条件刷回白色，
         // 会把选中行的淡蓝底覆盖掉。两处硬切一并删除，手感更干净也修了选中态 bug。
         wrapper.setOnMouseEntered(e -> {
-            Timeline in = new Timeline(new KeyFrame(Duration.ZERO, new KeyValue(hoverFrame.opacityProperty(), hoverFrame.getOpacity()), new KeyValue(hoverFrame.translateXProperty(), hoverFrame.getTranslateX()), new KeyValue(hoverFrame.translateYProperty(), hoverFrame.getTranslateY())), new KeyFrame(Duration.millis(90), new KeyValue(hoverFrame.opacityProperty(), 1.0), new KeyValue(hoverFrame.translateXProperty(), 0.0), new KeyValue(hoverFrame.translateYProperty(), 0.0)));
+            // 快速划过时先停掉上一段，避免两条动画同帧抢 opacity 造成闪烁
+            if (wrapper.getProperties().get("hoverTL") instanceof Timeline prev) prev.stop();
+            Timeline in = new Timeline(new KeyFrame(Duration.ZERO, new KeyValue(hoverFrame.opacityProperty(), hoverFrame.getOpacity()), new KeyValue(hoverFrame.translateXProperty(), hoverFrame.getTranslateX()), new KeyValue(hoverFrame.translateYProperty(), hoverFrame.getTranslateY())), new KeyFrame(Duration.millis(150), new KeyValue(hoverFrame.opacityProperty(), 1.0, Interpolator.EASE_OUT), new KeyValue(hoverFrame.translateXProperty(), 0.0, Interpolator.EASE_OUT), new KeyValue(hoverFrame.translateYProperty(), 0.0, Interpolator.EASE_OUT)));
+            wrapper.getProperties().put("hoverTL", in);
             in.play();
         });
         wrapper.setOnMouseExited(e -> {
-            Timeline out = new Timeline(new KeyFrame(Duration.ZERO, new KeyValue(hoverFrame.opacityProperty(), hoverFrame.getOpacity()), new KeyValue(hoverFrame.translateXProperty(), hoverFrame.getTranslateX()), new KeyValue(hoverFrame.translateYProperty(), hoverFrame.getTranslateY())), new KeyFrame(Duration.millis(160), new KeyValue(hoverFrame.opacityProperty(), 0.0), new KeyValue(hoverFrame.translateXProperty(), 2.0), new KeyValue(hoverFrame.translateYProperty(), 2.0)));
+            if (wrapper.getProperties().get("hoverTL") instanceof Timeline prev) prev.stop();
+            Timeline out = new Timeline(new KeyFrame(Duration.ZERO, new KeyValue(hoverFrame.opacityProperty(), hoverFrame.getOpacity()), new KeyValue(hoverFrame.translateXProperty(), hoverFrame.getTranslateX()), new KeyValue(hoverFrame.translateYProperty(), hoverFrame.getTranslateY())), new KeyFrame(Duration.millis(220), new KeyValue(hoverFrame.opacityProperty(), 0.0, Interpolator.EASE_OUT), new KeyValue(hoverFrame.translateXProperty(), 4.0, Interpolator.EASE_OUT), new KeyValue(hoverFrame.translateYProperty(), 4.0, Interpolator.EASE_OUT)));
+            wrapper.getProperties().put("hoverTL", out);
             out.setOnFinished(ev -> hoverFrame.setOpacity(0));
             out.play();
         });
 
         wrapper.setOnMouseClicked(e -> {
             System.out.println("[fav] 选择视频: " + video.title + " (" + video.bvid + ")");
-            currentBvid = video.bvid;
             bindQueueFromView(video);
-            loadAndSetCover(video.bvid);
-            applyLeftTitle(video.bvid, video.title);
-            currentFavVideo = video;
-            leftArtist.setText(video.upName);
-            loadLyricForCurrent();   // 必须在 setText 之后
-            leftTime.setText("0:00 / " + video.durationStr());
-            progressSlider.setMax(1); progressSlider.setValue(0);
-            lastKnownTotal = 0; // ★ 重置
-            setPlayIcon(true);
+            playTrack(video);
 
-            pauseOnReady = false; // 用户主动播放，取消"就绪即暂停"
-            if (audioPlayer != null) {
-                audioPlayer.playBvid(video.bvid);
-            }
-            if (playNavButton != null) playNavButton.getToggle().setSelected(true);
-            rememberPlayback(video.bvid);
-
-            refreshRightPlaylistSelection();
-
-            wrapper.setOpacity(0.6);
+            wrapper.setOpacity(0.72);
             Timeline tl = new Timeline(
-                    new KeyFrame(Duration.ZERO, new KeyValue(wrapper.opacityProperty(), 0.6)),
-                    new KeyFrame(Duration.millis(220), new KeyValue(wrapper.opacityProperty(), 1.0, Interpolator.EASE_OUT))
+                    new KeyFrame(Duration.ZERO, new KeyValue(wrapper.opacityProperty(), 0.72)),
+                    new KeyFrame(Duration.millis(280), new KeyValue(wrapper.opacityProperty(), 1.0, Interpolator.EASE_OUT))
             );
             tl.play();
 
@@ -5899,6 +7034,24 @@ public class PlayerApp extends Application {
                 + "-fx-prompt-text-fill:" + C_SUB + ";");
         HBox.setHgrow(searchField, Priority.ALWAYS);
 
+        // 输入框清空按钮：有内容时才出现，点一下回到空态
+        Button clearFieldBtn = new Button("×");
+        clearFieldBtn.setPrefSize(28, 28);
+        clearFieldBtn.setMinSize(28, 28);
+        clearFieldBtn.setStyle("-fx-background-color:transparent;-fx-text-fill:" + C_SUB
+                + ";-fx-font-size:15px;-fx-cursor:hand;-fx-padding:0;");
+        clearFieldBtn.setVisible(false);
+        clearFieldBtn.setManaged(false);
+        clearFieldBtn.setOnAction(e -> {
+            searchField.clear();
+            searchField.requestFocus();
+        });
+        searchField.textProperty().addListener((o, ov, nv) -> {
+            boolean has = nv != null && !nv.isEmpty();
+            clearFieldBtn.setVisible(has);
+            clearFieldBtn.setManaged(has);
+        });
+
         Button searchBtn = new Button("搜索");
         searchBtn.setPrefHeight(36);
         searchBtn.setMinHeight(36);
@@ -5910,6 +7063,7 @@ public class PlayerApp extends Application {
                 + "-fx-padding:0 22;"
                 + "-fx-cursor:hand;");
         attachBtnHover(searchBtn);   // 与播放页播放键相同的 hover 放大 + 阴影反馈
+        searchBtnRef = searchBtn;
         searchBtn.setOnAction(e -> {
             // 与播放键点击一致的缩放回弹
             searchBtn.setScaleX(0.97);
@@ -5929,10 +7083,18 @@ public class PlayerApp extends Application {
         });
         searchField.setOnAction(e -> doSearch(searchField.getText()));
 
-        HBox inputRow = new HBox(10, searchField, searchBtn);
+        HBox inputRow = new HBox(10, searchField, clearFieldBtn, searchBtn);
         inputRow.setAlignment(Pos.CENTER_LEFT);
         inputRow.setMinHeight(Region.USE_PREF_SIZE);
-        VBox searchCard = createSettingsCard("搜索", inputRow);
+
+        // 最近搜索：只在"没有结果"时露出，点一下就再搜一次
+        searchHistoryBox = new HBox(8);
+        searchHistoryBox.setAlignment(Pos.CENTER_LEFT);
+        searchHistoryBox.setPadding(new Insets(10, 0, 0, 0));
+        searchHistoryBox.setVisible(false);
+        searchHistoryBox.setManaged(false);
+
+        VBox searchCard = createSettingsCard("搜索", inputRow, searchHistoryBox);
         searchCard.setMaxWidth(Double.MAX_VALUE);
 
         // ---- 结果 ----
@@ -5941,19 +7103,73 @@ public class PlayerApp extends Application {
         searchStatusLabel.setPadding(new Insets(0, 0, 8, 0));
 
         searchResultsBox = new VBox(2);
-        VBox resultCard = createSettingsCard("搜索结果", searchStatusLabel, searchResultsBox);
+        // 结果列表独立滚动（和歌单页一致）：缓动滚轮 + 静止半隐滚动条 + 上下边缘渐隐
+        ScrollPane resultScroll = new ScrollPane(searchResultsBox);
+        resultScroll.setFitToWidth(true);
+        resultScroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        resultScroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;-fx-border-color:transparent;");
+        attachSmoothVerticalScroll(resultScroll);
+        attachScrollbarAutoFade(resultScroll);
+        StackPane resultWrap = wrapWithEdgeFade(resultScroll, theme("panel"));
+        attachBackToTop(resultWrap, resultScroll);
+
+        // 卡片手工搭（不用 createSettingsCard）：滚动区需要 VGrow 撑满卡片高度，
+        // createSettingsCard 内部的普通 VBox 不会让子节点长高，列表就会一直按内容高度往上顶。
+        Label resultHeader = new Label("搜索结果");
+        resultHeader.setStyle("-fx-text-fill:" + C_TEXT + ";-fx-font-size:14px;-fx-font-weight:bold;");
+        resultHeader.setPadding(new Insets(0, 0, 10, 0));
+        VBox resultCard = new VBox(0, resultHeader, searchStatusLabel, resultWrap);
+        resultCard.setPadding(new Insets(16, 20, 16, 20));
+        resultCard.setStyle("-fx-background-color:-card-bg;-fx-background-radius:10;-fx-border-color:"
+                + theme("cardBorder") + ";-fx-border-width:1;-fx-border-radius:10;");
         resultCard.setMaxWidth(Double.MAX_VALUE);
+        VBox.setVgrow(resultWrap, Priority.ALWAYS);
         VBox.setVgrow(resultCard, Priority.ALWAYS);
+        // 卡片悬停阴影与歌单页/设置页卡片一致：平时微弱灰影，悬停变蓝并轻轻浮起
+        DropShadow resultShadow = new DropShadow(8, 0, 2, Color.rgb(0, 0, 0, 0.04));
+        resultCard.setEffect(resultShadow);
+        resultCard.setOnMouseEntered(e -> {
+            if (resultCard.getProperties().get("cardHoverTL") instanceof Timeline prev) prev.stop();
+            Timeline t = new Timeline(
+                    new KeyFrame(Duration.ZERO,
+                            new KeyValue(resultShadow.colorProperty(), resultShadow.getColor()),
+                            new KeyValue(resultShadow.radiusProperty(), resultShadow.getRadius()),
+                            new KeyValue(resultCard.translateYProperty(), resultCard.getTranslateY())),
+                    new KeyFrame(Duration.millis(260),
+                            new KeyValue(resultShadow.colorProperty(), Color.web(C_PRIMARY, 0.25), Interpolator.EASE_OUT),
+                            new KeyValue(resultShadow.radiusProperty(), 16.0, Interpolator.EASE_OUT)),
+                    new KeyFrame(Duration.millis(320),
+                            new KeyValue(resultCard.translateYProperty(), -2.0, Interpolator.EASE_BOTH)));
+            resultCard.getProperties().put("cardHoverTL", t);
+            t.play();
+        });
+        resultCard.setOnMouseExited(e -> {
+            if (resultCard.getProperties().get("cardHoverTL") instanceof Timeline prev) prev.stop();
+            Timeline t = new Timeline(
+                    new KeyFrame(Duration.ZERO,
+                            new KeyValue(resultShadow.colorProperty(), resultShadow.getColor()),
+                            new KeyValue(resultShadow.radiusProperty(), resultShadow.getRadius()),
+                            new KeyValue(resultCard.translateYProperty(), resultCard.getTranslateY())),
+                    new KeyFrame(Duration.millis(280),
+                            new KeyValue(resultShadow.colorProperty(), Color.rgb(0, 0, 0, 0.04), Interpolator.EASE_OUT),
+                            new KeyValue(resultShadow.radiusProperty(), 8.0, Interpolator.EASE_OUT)),
+                    new KeyFrame(Duration.millis(340),
+                            new KeyValue(resultCard.translateYProperty(), 0.0, Interpolator.EASE_BOTH)));
+            resultCard.getProperties().put("cardHoverTL", t);
+            t.play();
+        });
 
         content.getChildren().addAll(searchCard, resultCard);
         content.setFillWidth(true);
         HBox.setHgrow(content, Priority.ALWAYS);
         root.getChildren().add(content);
 
-        // 切走再回来：恢复上次的搜索结果
+        // 切走再回来：恢复上次的搜索结果；没有结果时露出最近搜索
         if (!searchResults.isEmpty()) {
             renderSearchResults();
             searchStatusLabel.setText("共 " + searchResults.size() + " 个结果");
+        } else {
+            rebuildSearchHistory();
         }
         return root;
     }
@@ -5969,29 +7185,103 @@ public class PlayerApp extends Application {
             searchStatusLabel.setText("未登录 B 站：请先在「设置 → 账号管理」登录后再搜索");
             return;
         }
+        if (searching) return;                       // 防连点重复请求
         final int token = ++searchToken;
+        searching = true;
+        setSearchBusy(true);
         searchStatusLabel.setText("正在搜索「" + kw + "」...");
-        searchResultsBox.getChildren().clear();
+        // 结果区先挂一行载入动画，比一片空白更像"在干活"
+        searchResultsBox.getChildren().setAll(createListLoadingRow("正在搜索「" + kw + "」…"));
         searchResults.clear();
+        rebuildSearchHistory();                      // 搜索中先收起历史
         new Thread(() -> {
             try {
                 List<FavVideo> list = searchBiliVideos(kw, 30);
                 javafx.application.Platform.runLater(() -> {
                     if (token != searchToken) return;
+                    searching = false;
+                    setSearchBusy(false);
                     searchResults.clear();
                     searchResults.addAll(list);
                     renderSearchResults();
                     searchStatusLabel.setText(list.isEmpty()
                             ? "没有找到与「" + kw + "」相关的视频"
                             : "共 " + list.size() + " 个结果");
+                    if (!list.isEmpty()) addSearchHistory(kw);
                 });
             } catch (Exception ex) {
                 javafx.application.Platform.runLater(() -> {
                     if (token != searchToken) return;
+                    searching = false;
+                    setSearchBusy(false);
+                    searchResultsBox.getChildren().clear();
+                    rebuildSearchHistory();
                     searchStatusLabel.setText("搜索失败：" + ex.getMessage());
                 });
             }
         }, "bili-search").start();
+    }
+
+    /** 搜索忙碌态：按钮禁用并显示「搜索中…」；输入框保持可编辑，方便马上改词 */
+    private void setSearchBusy(boolean busy) {
+        if (searchBtnRef != null) {
+            searchBtnRef.setDisable(busy);
+            searchBtnRef.setText(busy ? "搜索中…" : "搜索");
+        }
+    }
+
+    /** 记一条搜索历史：去重、置顶、最多 10 条并落盘 */
+    private void addSearchHistory(String kw) {
+        if (kw == null || kw.isBlank()) return;
+        searchHistory.remove(kw);
+        searchHistory.add(0, kw);
+        while (searchHistory.size() > 10) searchHistory.remove(searchHistory.size() - 1);
+        saveSettings();
+        rebuildSearchHistory();
+    }
+
+    /** 最近搜索词条：仅在没有结果且不在搜索中时显示，点一条直接再搜 */
+    private void rebuildSearchHistory() {
+        if (searchHistoryBox == null) return;
+        searchHistoryBox.getChildren().clear();
+        boolean show = !searching && searchResults.isEmpty() && !searchHistory.isEmpty();
+        searchHistoryBox.setVisible(show);
+        searchHistoryBox.setManaged(show);
+        if (!show) return;
+
+        Label tip = new Label("最近搜索");
+        tip.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        searchHistoryBox.getChildren().add(tip);
+        for (String kw : new ArrayList<>(searchHistory)) {
+            searchHistoryBox.getChildren().add(createHistoryChip(kw));
+        }
+        Label clear = new Label("清空");
+        clear.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;-fx-cursor:hand;");
+        clear.setPadding(new Insets(4, 6, 4, 6));
+        clear.setOnMouseEntered(e -> clear.setStyle("-fx-text-fill:" + C_PRIMARY + ";-fx-font-size:11px;-fx-cursor:hand;"));
+        clear.setOnMouseExited(e -> clear.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;-fx-cursor:hand;"));
+        clear.setOnMouseClicked(e -> {
+            searchHistory.clear();
+            saveSettings();
+            rebuildSearchHistory();
+        });
+        searchHistoryBox.getChildren().add(clear);
+    }
+
+    /** 历史词胶囊：hover 加一层淡底色，点了回填输入框并搜索 */
+    private Label createHistoryChip(String kw) {
+        Label chip = new Label(kw);
+        String base = "-fx-font-size:12px;-fx-background-radius:12;-fx-padding:4 12;-fx-cursor:hand;";
+        chip.setStyle("-fx-text-fill:" + C_PRIMARY + ";-fx-background-color:" + rgba(C_PRIMARY, 0.08) + ";" + base);
+        chip.setOnMouseEntered(e -> chip.setStyle("-fx-text-fill:" + C_PRIMARY
+                + ";-fx-background-color:" + rgba(C_PRIMARY, 0.16) + ";" + base));
+        chip.setOnMouseExited(e -> chip.setStyle("-fx-text-fill:" + C_PRIMARY
+                + ";-fx-background-color:" + rgba(C_PRIMARY, 0.08) + ";" + base));
+        chip.setOnMouseClicked(e -> {
+            if (searchField != null) searchField.setText(kw);
+            doSearch(kw);
+        });
+        return chip;
     }
 
     private void renderSearchResults() {
@@ -6000,12 +7290,19 @@ public class PlayerApp extends Application {
         for (FavVideo v : searchResults) {
             searchResultsBox.getChildren().add(createSearchResultRow(v));
         }
+        if (!searchResults.isEmpty()) {
+            animateListRowsIn(searchResultsBox);   // 行错峰淡入，结果"浮"出来
+        }
+        rebuildSearchHistory();                    // 有结果时收起历史，没有时再露出
     }
 
-    /** 搜索结果行：标题 + UP/时长，hover/选中样式与播放页列表一致 */
+    /** 搜索结果行：hover 浮框、左竖条、选中态都跟歌单页行保持一致 */
     private HBox createSearchResultRow(FavVideo video) {
         Label title = new Label(resolveTitle(video.bvid, video.title));
         title.setStyle("-fx-text-fill:" + C_TEXT + ";-fx-font-size:13px;");
+        title.setTextOverrun(OverrunStyle.ELLIPSIS);
+        title.setMaxWidth(Double.MAX_VALUE);
+        HBox.setHgrow(title, Priority.ALWAYS);
 
         String up = (video.upName == null || video.upName.isBlank()) ? "未知歌手" : video.upName;
         Label sub = new Label(up + "  ·  " + video.durationStr());
@@ -6025,23 +7322,67 @@ public class PlayerApp extends Application {
         HBox row = new HBox(8, leftBar, info);
         row.setPadding(new Insets(6, 10, 6, 6));
         row.setAlignment(Pos.CENTER_LEFT);
-        row.getProperties().put("leftBar", leftBar);
-        row.getProperties().put("bvid", video.bvid);
-        updateRowSelection(row, video.bvid.equals(currentBvid));
 
-        row.setOnMouseEntered(e -> {
-            if (!video.bvid.equals(currentBvid)) {
-                row.setStyle("-fx-background-color:" + rgba(C_PRIMARY, 0.10)
-                        + ";-fx-background-radius:6;-fx-cursor:hand;");
-            }
+        StackPane cell = new StackPane(row);
+        cell.setPadding(new Insets(0));
+
+        // 与歌单页同一套 hover 浮框：淡蓝底 + 细边框，从右下轻轻滑入
+        StackPane hoverFrame = new StackPane();
+        hoverFrame.setMinSize(0, 0);
+        hoverFrame.setMaxSize(Double.MAX_VALUE, Double.MAX_VALUE);
+        hoverFrame.setBackground(new Background(
+                new BackgroundFill(Color.web(C_PRIMARY, 0.10), new CornerRadii(6), Insets.EMPTY)));
+        hoverFrame.setBorder(new Border(
+                new BorderStroke(Color.web(C_PRIMARY, 0.40), BorderStrokeStyle.SOLID, new CornerRadii(6), new BorderWidths(1))));
+        hoverFrame.setOpacity(0);
+        hoverFrame.setTranslateX(4);
+        hoverFrame.setTranslateY(4);
+        hoverFrame.setMouseTransparent(true);
+        cell.getChildren().add(hoverFrame);
+
+        HBox wrapper = new HBox(cell);
+        HBox.setHgrow(cell, Priority.ALWAYS);
+        wrapper.setAlignment(Pos.CENTER_LEFT);
+        wrapper.getProperties().put("leftBar", leftBar);
+        wrapper.getProperties().put("bvid", video.bvid);
+        wrapper.getProperties().put("titleLabel", title);
+        updateRowSelection(wrapper, video.bvid.equals(currentBvid));
+
+        wrapper.setOnMouseEntered(e -> {
+            if (wrapper.getProperties().get("hoverTL") instanceof Timeline prev) prev.stop();
+            Timeline in = new Timeline(
+                    new KeyFrame(Duration.ZERO,
+                            new KeyValue(hoverFrame.opacityProperty(), hoverFrame.getOpacity()),
+                            new KeyValue(hoverFrame.translateXProperty(), hoverFrame.getTranslateX()),
+                            new KeyValue(hoverFrame.translateYProperty(), hoverFrame.getTranslateY())),
+                    new KeyFrame(Duration.millis(150),
+                            new KeyValue(hoverFrame.opacityProperty(), 1.0, Interpolator.EASE_OUT),
+                            new KeyValue(hoverFrame.translateXProperty(), 0.0, Interpolator.EASE_OUT),
+                            new KeyValue(hoverFrame.translateYProperty(), 0.0, Interpolator.EASE_OUT)));
+            wrapper.getProperties().put("hoverTL", in);
+            in.play();
         });
-        row.setOnMouseExited(e -> updateRowSelection(row, video.bvid.equals(currentBvid)));
-        row.setOnMouseClicked(e -> {
+        wrapper.setOnMouseExited(e -> {
+            if (wrapper.getProperties().get("hoverTL") instanceof Timeline prev) prev.stop();
+            Timeline out = new Timeline(
+                    new KeyFrame(Duration.ZERO,
+                            new KeyValue(hoverFrame.opacityProperty(), hoverFrame.getOpacity()),
+                            new KeyValue(hoverFrame.translateXProperty(), hoverFrame.getTranslateX()),
+                            new KeyValue(hoverFrame.translateYProperty(), hoverFrame.getTranslateY())),
+                    new KeyFrame(Duration.millis(220),
+                            new KeyValue(hoverFrame.opacityProperty(), 0.0, Interpolator.EASE_OUT),
+                            new KeyValue(hoverFrame.translateXProperty(), 4.0, Interpolator.EASE_OUT),
+                            new KeyValue(hoverFrame.translateYProperty(), 4.0, Interpolator.EASE_OUT)));
+            wrapper.getProperties().put("hoverTL", out);
+            out.setOnFinished(ev -> hoverFrame.setOpacity(0));
+            out.play();
+        });
+        wrapper.setOnMouseClicked(e -> {
             if (e.getButton() != javafx.scene.input.MouseButton.PRIMARY) return;
             // 用快照绑定连播队列：之后重新搜索会清空 searchResults，不能把正在播放的队列一起改掉
             startPlaybackFromRow(video, new ArrayList<>(searchResults));
         });
-        return row;
+        return wrapper;
     }
 
     private void refreshSearchSelection() {
@@ -6195,8 +7536,9 @@ public class PlayerApp extends Application {
     }
 
     /**
-     * 让列表 ScrollPane 支持鼠标滚轮平滑滚动：拦截默认滚动，用短动画把 vvalue 缓动到目标位置，
-     * 连续滚动时目标累加，避免生硬跳变（"闪一下"）。不影响原有的滚动到底懒加载监听。
+     * 让 ScrollPane 支持鼠标滚轮平滑滚动：拦截默认滚动，逐帧把 vvalue 缓动逼近目标位置。
+     * 连续滚动时只更新目标、不重启动画，所以手感是连续带惯性的，不会每次滚轮都"顿一下"。
+     * 收尾会精确落到 0/1，不影响原有的滚动到底懒加载监听。
      */
     private void attachSmoothVerticalScroll(ScrollPane scroll) {
         final double[] target = {scroll.getVvalue()};
@@ -6205,6 +7547,9 @@ public class PlayerApp extends Application {
         // 否则默认滚动会先「跳一格」，再叠加我们的动画，呈现生硬跳变。拦截后完全由动画缓动驱动。
         scroll.addEventFilter(ScrollEvent.SCROLL, (ScrollEvent e) -> {
             if (e.getDeltaY() == 0) return;
+            // 嵌套滚动区：事件来自更内层的 ScrollPane 时让给它处理，
+            // 否则外层在捕获阶段 consume 掉，内层列表就滚不动了
+            if (isInsideNestedScrollPane(e.getTarget(), scroll)) return;
             // 按「一次滚轮滚动的行数」计算位移，而非固定 vvalue 比例：
             // 系统给的滚动量 deltaY 已包含其设定的滚轮行数（以像素计），换算成 vvalue 增量后，
             // 不论列表长短，一次滚轮滚过的行数都一致，不再出现短列表猛跳、长列表几乎不动。
@@ -6213,15 +7558,284 @@ public class PlayerApp extends Application {
             double range = contentH - viewport;
             if (range <= 1) return;                  // 内容未超出视口，无需滚动
             e.consume();                              // 捕获阶段拦截默认滚动，改由动画驱动
-            double dv = e.getDeltaY() / range;        // 像素位移 → vvalue 增量（一次滚轮=系统设定的行数）
-            target[0] = Math.max(0.0, Math.min(1.0, target[0] - dv));
-            if (anim[0] != null) anim[0].stop();
-            double from = scroll.getVvalue();
-            Timeline tl = new Timeline(
-                    new KeyFrame(Duration.ZERO, new KeyValue(scroll.vvalueProperty(), from, Interpolator.EASE_OUT)),
-                    new KeyFrame(Duration.millis(180), new KeyValue(scroll.vvalueProperty(), target[0], Interpolator.EASE_OUT)));
+            boolean running = anim[0] != null && anim[0].getStatus() == Animation.Status.RUNNING;
+            // 动画没在跑时用当前值重新对齐目标：拖动过滚动条后，目标不会残留旧位置导致跳变
+            if (!running) target[0] = scroll.getVvalue();
+            target[0] = Math.max(0.0, Math.min(1.0, target[0] - e.getDeltaY() / range));
+            if (running) return;                      // 已在缓动中：只累加目标，等它自己追上来
+            Timeline tl = new Timeline(new KeyFrame(Duration.millis(16), ev -> {
+                double diff = target[0] - scroll.getVvalue();
+                if (Math.abs(diff) < 0.0012) {        // 收尾：精确落到目标（到底=1，可触发懒加载）
+                    scroll.setVvalue(target[0]);
+                    anim[0].stop();
+                    return;
+                }
+                // 每帧逼近 26%：起步轻快、末端自然减速，接近系统滚动的惯性手感
+                scroll.setVvalue(scroll.getVvalue() + diff * 0.26);
+            }));
+            tl.setCycleCount(Animation.INDEFINITE);
             anim[0] = tl;
             tl.play();
+        });
+    }
+
+    /** 事件目标是否位于 outer 内部更深一层的 ScrollPane 里（嵌套列表的滚轮要交给内层） */
+    private static boolean isInsideNestedScrollPane(Object target, ScrollPane outer) {
+        if (!(target instanceof Node n)) return false;
+        for (Node p = n; p != null && p != outer; p = p.getParent()) {
+            if (p instanceof ScrollPane) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 滚动条自动淡入淡出：静止时保持半透明、不抢视线，鼠标移进滚动区域才淡入到完全可见。
+     * 底层 ScrollBar 由 skin 创建，所以 skin 就绪后再绑定一次不透明度。
+     */
+    private void attachScrollbarAutoFade(ScrollPane scroll) {
+        DoubleProperty barOpacity = new SimpleDoubleProperty(0.45);
+        Runnable bindBars = () -> {
+            for (Node n : scroll.lookupAll(".scroll-bar")) {
+                if (!(n instanceof ScrollBar sb)) continue;
+                if (sb.getOrientation() != Orientation.VERTICAL) continue;
+                if (sb.getProperties().containsKey("autoFade")) continue;   // 避免重复绑定
+                sb.getProperties().put("autoFade", Boolean.TRUE);
+                sb.opacityProperty().bind(barOpacity);
+            }
+        };
+        Runnable ensureBind = () -> Platform.runLater(bindBars);
+        if (scroll.getSkin() != null) ensureBind.run();
+        scroll.skinProperty().addListener((o, ov, nv) -> { if (nv != null) ensureBind.run(); });
+
+        Timeline fade = new Timeline();
+        scroll.addEventHandler(MouseEvent.MOUSE_ENTERED, e -> fadeTo(fade, barOpacity, 1.0, 150));
+        scroll.addEventHandler(MouseEvent.MOUSE_EXITED, e -> fadeTo(fade, barOpacity, 0.45, 320));
+    }
+
+    /** 复用同一条 Timeline 改关键帧，避免鼠标反复移入移出时不断新建动画对象 */
+    private static void fadeTo(Timeline tl, DoubleProperty prop, double value, int ms) {
+        tl.stop();
+        tl.getKeyFrames().setAll(new KeyFrame(Duration.millis(ms),
+                new KeyValue(prop, value, Interpolator.EASE_OUT)));
+        tl.play();
+    }
+
+    /**
+     * 载入动画：主题色圆弧绕一圈浅色轨道匀速旋转。
+     * 只改绘制变换、不触发布局；显隐与启停统一走 setSpinnerActive。
+     */
+    private StackPane createRingSpinner(double size) {
+        double stroke = 2.0;
+        double r = Math.max(3, size / 2 - stroke);
+        Circle track = new Circle(r, Color.TRANSPARENT);
+        track.setStroke(Color.web(C_PRIMARY, 0.16));
+        track.setStrokeWidth(stroke);
+
+        Circle arc = new Circle(r, Color.TRANSPARENT);
+        arc.setStroke(Color.web(C_PRIMARY));
+        arc.setStrokeWidth(stroke);
+        arc.setStrokeLineCap(StrokeLineCap.ROUND);
+        double circumference = 2 * Math.PI * r;
+        // 虚线段 ≈ 1/4 圈，其余留空：转起来就是一个缺口圆环
+        arc.getStrokeDashArray().setAll(circumference * 0.26, circumference * 0.74);
+        arc.setRotate(-90);                       // 从正上方起步，视觉更自然
+        RotateTransition rt = new RotateTransition(Duration.millis(850), arc);
+        rt.setByAngle(360);
+        rt.setInterpolator(Interpolator.LINEAR);
+        rt.setCycleCount(Animation.INDEFINITE);
+
+        StackPane box = new StackPane(track, arc);
+        box.setMinSize(size, size);
+        box.setPrefSize(size, size);
+        box.setMaxSize(size, size);
+        box.setOpacity(0);
+        box.setVisible(false);
+        box.setManaged(false);
+        box.getProperties().put("spin", rt);
+        return box;
+    }
+
+    /** 启停载入动画：显示时淡入并开始旋转；隐藏时淡出后再收起（不占布局） */
+    private void setSpinnerActive(Node spinner, boolean on) {
+        if (spinner == null) return;
+        Object spin = spinner.getProperties().get("spin");
+        if (on) {
+            spinner.setVisible(true);
+            spinner.setManaged(true);
+            if (spin instanceof RotateTransition rt) rt.play();
+            FadeTransition ft = new FadeTransition(Duration.millis(140), spinner);
+            ft.setToValue(1.0);
+            ft.play();
+        } else {
+            if (spin instanceof RotateTransition rt) rt.stop();
+            FadeTransition ft = new FadeTransition(Duration.millis(160), spinner);
+            ft.setToValue(0.0);
+            ft.setOnFinished(e -> { spinner.setVisible(false); spinner.setManaged(false); });
+            ft.play();
+        }
+    }
+
+    /** 列表「载入中」占位行：旋转圆环 + 提示文字（纯视觉占位，不参与列表业务数据） */
+    private HBox createListLoadingRow(String text) {
+        StackPane spinner = createRingSpinner(14);
+        setSpinnerActive(spinner, true);
+        Label tip = new Label(text);
+        tip.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:12px;");
+        HBox row = new HBox(10, spinner, tip);
+        row.setAlignment(Pos.CENTER_LEFT);
+        row.setPadding(new Insets(12, 6, 12, 6));
+        // 占位行被移除（列表重建）时停掉旋转，避免动画一直持有已废弃节点
+        row.parentProperty().addListener((o, ov, nv) -> { if (nv == null) setSpinnerActive(spinner, false); });
+        return row;
+    }
+
+    /** 列表行错峰淡入 + 轻微上浮：载入/刷新时逐行冒出，而不是整屏内容一次性弹出 */
+    private void animateListRowsIn(VBox box) {
+        int i = 0;
+        for (Node n : box.getChildren()) {
+            n.setOpacity(0);
+            n.setTranslateY(16);
+            Timeline tl = new Timeline(new KeyFrame(Duration.millis(300),
+                    new KeyValue(n.opacityProperty(), 1.0, Interpolator.EASE_OUT),
+                    new KeyValue(n.translateYProperty(), 0.0, Interpolator.EASE_BOTH)));
+            tl.setDelay(Duration.millis(Math.min(i++, 12) * 26));   // 前 12 行错峰，其余同时进场，避免长列表拖太久
+            tl.play();
+        }
+    }
+
+    // ===== 滚动列表：上下边缘渐隐 =====
+    private static final double EDGE_FADE_H = 24;
+
+    /**
+     * 给滚动列表加「上下淡入淡出」：把滚动区包进 StackPane，上下各叠一层与底色同色的渐变遮罩。
+     * 遮罩鼠标穿透、不影响滚动与点击；滚到顶/底时对应一侧的遮罩淡出，内容不会被硬生生切断。
+     * fadeColor 传列表背后的底色（卡片白 / 右侧淡蓝等），渐变到该色的 0 透明版——直接用 transparent 会泛灰。
+     */
+    private StackPane wrapWithEdgeFade(ScrollPane scroll, String fadeColor) {
+        Region topFade = createEdgeFadeLayer(fadeColor, true);
+        Region bottomFade = createEdgeFadeLayer(fadeColor, false);
+        StackPane wrap = new StackPane(scroll, topFade, bottomFade);
+        StackPane.setAlignment(topFade, Pos.TOP_CENTER);
+        StackPane.setAlignment(bottomFade, Pos.BOTTOM_CENTER);
+
+        Runnable sync = () -> {
+            Node content = scroll.getContent();
+            double viewport = scroll.getViewportBounds().getHeight();
+            double contentH = content == null ? 0 : content.getLayoutBounds().getHeight();
+            boolean scrollable = viewport > 1 && contentH - viewport > 1;   // 内容不足一屏时不显示渐隐，免得把仅有的内容压暗
+            boolean atTop = !scrollable || scroll.getVvalue() <= 0.003;
+            boolean atBottom = !scrollable || scroll.getVvalue() >= 0.997;
+            setEdgeFadeShown(topFade, scrollable && !atTop);
+            setEdgeFadeShown(bottomFade, scrollable && !atBottom);
+        };
+        scroll.vvalueProperty().addListener((o, ov, nv) -> sync.run());
+        scroll.viewportBoundsProperty().addListener((o, ov, nv) -> sync.run());
+        if (scroll.getContent() != null) {
+            scroll.getContent().layoutBoundsProperty().addListener((o, ov, nv) -> sync.run());
+        }
+        // 列表重新填充（换内容节点）后要重新挂尺寸监听，否则遮罩不跟随内容高度
+        scroll.contentProperty().addListener((o, ov, nv) -> {
+            if (nv != null) nv.layoutBoundsProperty().addListener((a, b, c) -> sync.run());
+            sync.run();
+        });
+        Platform.runLater(sync);
+        return wrap;
+    }
+
+    /** 渐隐层：从列表底色渐变到同色的全透明版，高度固定，鼠标穿透 */
+    private Region createEdgeFadeLayer(String color, boolean top) {
+        Region r = new Region();
+        r.setMouseTransparent(true);
+        r.setMinHeight(EDGE_FADE_H);
+        r.setPrefHeight(EDGE_FADE_H);
+        r.setMaxHeight(EDGE_FADE_H);
+        r.setOpacity(0);
+        r.setStyle("-fx-background-color: linear-gradient(to " + (top ? "bottom" : "top")
+                + ", " + rgba(color, 1.0) + ", " + rgba(color, 0.0) + ");");
+        return r;
+    }
+
+    /** 渐隐层显隐：短淡入淡出，避免滚到顶/底时遮罩"啪"地消失 */
+    private void setEdgeFadeShown(Region layer, boolean on) {
+        double target = on ? 1.0 : 0.0;
+        if (Math.abs(layer.getOpacity() - target) < 0.01) return;
+        Timeline tl = (Timeline) layer.getProperties().get("edgeFadeTL");
+        if (tl == null) {
+            tl = new Timeline();
+            layer.getProperties().put("edgeFadeTL", tl);
+        }
+        fadeTo(tl, layer.opacityProperty(), target, 220);
+    }
+
+    /**
+     * 列表右下角的「回到顶部」按钮：滚动离开顶部后淡入，点一下缓动滚回顶部。
+     * 挂在 wrapWithEdgeFade 的 StackPane 上（覆盖层），不占列表布局空间。
+     */
+    private void attachBackToTop(StackPane wrap, ScrollPane scroll) {
+        if (wrap == null || scroll == null) return;
+        Button top = new Button("↑");
+        top.setMinSize(32, 32);
+        top.setPrefSize(32, 32);
+        top.setMaxSize(32, 32);
+        top.setStyle("-fx-background-color:" + rgba(C_PRIMARY, 0.92) + ";-fx-text-fill:white;"
+                + "-fx-font-size:15px;-fx-background-radius:16;-fx-padding:0;-fx-cursor:hand;");
+        top.setEffect(new DropShadow(10, 0, 3, Color.web(C_PRIMARY, 0.30)));
+        top.setOpacity(0);
+        top.setScaleX(0.8);
+        top.setScaleY(0.8);
+        top.setVisible(false);
+        attachButtonFx(top);
+        StackPane.setAlignment(top, Pos.BOTTOM_RIGHT);
+        StackPane.setMargin(top, new Insets(0, 20, 10, 0));   // 右侧留出滚动条宽度，避免压住滑块
+        wrap.getChildren().add(top);
+
+        final boolean[] shown = {false};
+        Runnable sync = () -> {
+            Node content = scroll.getContent();
+            double viewport = scroll.getViewportBounds().getHeight();
+            double contentH = content == null ? 0 : content.getLayoutBounds().getHeight();
+            boolean canScroll = viewport > 1 && contentH - viewport > 1;
+            boolean show = canScroll && scroll.getVvalue() > 0.03;
+            if (show == shown[0]) return;
+            shown[0] = show;
+            Timeline tl = (Timeline) top.getProperties().get("backTopShowTL");
+            if (tl != null) tl.stop();
+            if (show) {
+                top.setVisible(true);
+                Timeline in = new Timeline(new KeyFrame(Duration.millis(180),
+                        new KeyValue(top.opacityProperty(), 1.0, Interpolator.EASE_OUT),
+                        new KeyValue(top.scaleXProperty(), 1.0, Interpolator.EASE_OUT),
+                        new KeyValue(top.scaleYProperty(), 1.0, Interpolator.EASE_OUT)));
+                top.getProperties().put("backTopShowTL", in);
+                in.play();
+            } else {
+                Timeline out = new Timeline(new KeyFrame(Duration.millis(160),
+                        new KeyValue(top.opacityProperty(), 0.0, Interpolator.EASE_OUT),
+                        new KeyValue(top.scaleXProperty(), 0.8, Interpolator.EASE_OUT),
+                        new KeyValue(top.scaleYProperty(), 0.8, Interpolator.EASE_OUT)));
+                out.setOnFinished(e -> top.setVisible(false));
+                top.getProperties().put("backTopShowTL", out);
+                out.play();
+            }
+        };
+        scroll.vvalueProperty().addListener((o, ov, nv) -> sync.run());
+        scroll.viewportBoundsProperty().addListener((o, ov, nv) -> sync.run());
+        if (scroll.getContent() != null) {
+            scroll.getContent().layoutBoundsProperty().addListener((o, ov, nv) -> sync.run());
+        }
+        scroll.contentProperty().addListener((o, ov, nv) -> {
+            if (nv != null) nv.layoutBoundsProperty().addListener((a, b, c) -> sync.run());
+            sync.run();
+        });
+
+        top.setOnAction(e -> {
+            Timeline old = (Timeline) scroll.getProperties().get("backTopScrollTL");
+            if (old != null) old.stop();
+            // 缓动滚回顶部，和其它滚动动画同一手感
+            Timeline anim = new Timeline(new KeyFrame(Duration.millis(420),
+                    new KeyValue(scroll.vvalueProperty(), 0.0, Interpolator.EASE_BOTH)));
+            scroll.getProperties().put("backTopScrollTL", anim);
+            anim.play();
         });
     }
 
@@ -6409,7 +8023,7 @@ public class PlayerApp extends Application {
 
     private StackPane createSettingsNavItem(String text, int index) {
         Label label = new Label(text);
-        label.setFont(Font.font(Font.getDefault().getFamily(), index == 0 ? FontWeight.BOLD : FontWeight.NORMAL, 13));
+        label.setFont(Font.font(Font.getDefault().getFamily(), index == 0 ? FontWeight.BOLD : FontWeight.NORMAL, 13 * uiFontScale));
         // 内联样式固定文字色，优先级高于任何 CSS，避免被意外覆盖成白色
         label.setStyle("-fx-text-fill:" + (index == 0 ? theme("selectedText") : C_TEXT) + ";");
         HBox.setHgrow(label, Priority.ALWAYS);
@@ -6431,8 +8045,9 @@ public class PlayerApp extends Application {
         row.setPadding(new Insets(0, 10, 0, 0));
 
         // 选中态的淡蓝背景：单独一层，用 opacity 做淡入淡出（原先是 setStyle 硬切，无法过渡）
+        // 底色改成「主题色轻染」：原来的 selectedBg 与侧栏淡蓝(rightBg)几乎同色，选中项看不出背景
         Region activeBg = new Region();
-        activeBg.setStyle("-fx-background-color:" + theme("selectedBg") + ";-fx-background-radius:8;");
+        activeBg.setStyle("-fx-background-color:" + rgba(C_PRIMARY, 0.16) + ";-fx-background-radius:8;");
         activeBg.setOpacity(index == 0 ? 1 : 0);
         activeBg.setMouseTransparent(true);
 
@@ -6451,21 +8066,25 @@ public class PlayerApp extends Application {
 
         cell.setOnMouseEntered(e -> {
             if (currentSettingsTab != index) {
+                if (cell.getProperties().get("hoverTL") instanceof Timeline prev) prev.stop();
                 Timeline in = new Timeline(
                         new KeyFrame(Duration.ZERO,
                                 new KeyValue(hoverBg.opacityProperty(), hoverBg.getOpacity())),
-                        new KeyFrame(Duration.millis(130),
-                                new KeyValue(hoverBg.opacityProperty(), 0.08, Interpolator.EASE_OUT)));
+                        new KeyFrame(Duration.millis(170),
+                                new KeyValue(hoverBg.opacityProperty(), 0.10, Interpolator.EASE_OUT)));
+                cell.getProperties().put("hoverTL", in);
                 in.play();
             }
         });
         cell.setOnMouseExited(e -> {
             if (currentSettingsTab != index) {
+                if (cell.getProperties().get("hoverTL") instanceof Timeline prev) prev.stop();
                 Timeline out = new Timeline(
                         new KeyFrame(Duration.ZERO,
                                 new KeyValue(hoverBg.opacityProperty(), hoverBg.getOpacity())),
-                        new KeyFrame(Duration.millis(160),
+                        new KeyFrame(Duration.millis(240),
                                 new KeyValue(hoverBg.opacityProperty(), 0.0, Interpolator.EASE_OUT)));
+                cell.getProperties().put("hoverTL", out);
                 out.play();
             }
         });
@@ -6486,22 +8105,23 @@ public class PlayerApp extends Application {
         // 停掉上一次未播完的切换动画：快速连点时两条 Timeline 会同时写同一批属性，导致竖条抖动
         if (cell.getProperties().get("navAnim") instanceof Timeline running) running.stop();
 
-        // 淡蓝背景淡入淡出 + 竖条从中心展开/收起，两者同一条 Timeline 保证节奏一致
+        // 淡蓝背景淡入淡出 + 竖条从中心展开/收起：底色先到位，竖条稍慢一拍展开，层次更柔和
         Timeline anim = new Timeline(
                 new KeyFrame(Duration.ZERO,
                         new KeyValue(activeBg.opacityProperty(), activeBg.getOpacity()),
                         new KeyValue(leftBar.opacityProperty(), leftBar.getOpacity()),
                         new KeyValue(leftBar.scaleYProperty(), leftBar.getScaleY())),
-                new KeyFrame(Duration.millis(180),
+                new KeyFrame(Duration.millis(200),
                         new KeyValue(activeBg.opacityProperty(), active ? 1.0 : 0.0, Interpolator.EASE_OUT),
-                        new KeyValue(leftBar.opacityProperty(), active ? 1.0 : 0.0, Interpolator.EASE_OUT),
-                        new KeyValue(leftBar.scaleYProperty(), active ? 1.0 : 0.35, Interpolator.EASE_OUT)));
+                        new KeyValue(leftBar.opacityProperty(), active ? 1.0 : 0.0, Interpolator.EASE_OUT)),
+                new KeyFrame(Duration.millis(300),
+                        new KeyValue(leftBar.scaleYProperty(), active ? 1.0 : 0.35, Interpolator.EASE_BOTH)));
         cell.getProperties().put("navAnim", anim);
         anim.play();
 
         // 选中态：深蓝粗体文字 + 淡蓝底 + 左竖条区分；未选中深灰；清晰可读，不用白色
         label.setStyle("-fx-text-fill:" + (active ? theme("selectedText") : C_TEXT) + ";");
-        label.setFont(Font.font(Font.getDefault().getFamily(), active ? FontWeight.BOLD : FontWeight.NORMAL, 13));
+        label.setFont(Font.font(Font.getDefault().getFamily(), active ? FontWeight.BOLD : FontWeight.NORMAL, 13 * uiFontScale));
         if (!active) {
             hoverBg.setOpacity(0);
         }
@@ -6539,17 +8159,20 @@ public class PlayerApp extends Application {
         // 点击后要先卡一下才开始动，观感就是"不丝滑"。
         // 旧内容朝"新内容来的反方向"滑出并淡出，给新内容让位。
         if (settingsSwitchOutTL != null) settingsSwitchOutTL.stop();   // 连点时停掉上一条，避免两条动画抢同一属性
+        if (settingsSwitchInTL != null) settingsSwitchInTL.stop();     // 入场还没跑完就切走：先停下，免得和退场抢属性
+        // 退场：透明度先走、位移/缩小稍慢一点（错开收尾），离场更轻，不像整块内容被同一帧抽走
         Timeline out = new Timeline(
                 new KeyFrame(Duration.ZERO,
                         new KeyValue(old.opacityProperty(), old.getOpacity()),
                         new KeyValue(old.scaleXProperty(), old.getScaleX()),
                         new KeyValue(old.scaleYProperty(), old.getScaleY()),
                         new KeyValue(old.translateXProperty(), old.getTranslateX())),
-                new KeyFrame(Duration.millis(120),
-                        new KeyValue(old.opacityProperty(), 0, Interpolator.EASE_IN),
-                        new KeyValue(old.scaleXProperty(), 0.985, Interpolator.EASE_IN),
-                        new KeyValue(old.scaleYProperty(), 0.985, Interpolator.EASE_IN),
-                        new KeyValue(old.translateXProperty(), -26 * dir, Interpolator.EASE_IN)));
+                new KeyFrame(Duration.millis(130),
+                        new KeyValue(old.opacityProperty(), 0, Interpolator.EASE_IN)),
+                new KeyFrame(Duration.millis(170),
+                        new KeyValue(old.scaleXProperty(), 0.975, Interpolator.EASE_IN),
+                        new KeyValue(old.scaleYProperty(), 0.975, Interpolator.EASE_IN),
+                        new KeyValue(old.translateXProperty(), -34 * dir, Interpolator.EASE_IN)));
         settingsSwitchOutTL = out;
         out.setOnFinished(e -> Platform.runLater(swapIn));
         out.play();
@@ -6572,32 +8195,37 @@ public class PlayerApp extends Application {
     /**
      * 新面板入场：按切换方向滑入 + 淡入 + 轻微放大/上浮。
      * dir=+1 从右滑入（点了后面的板块），dir=-1 从左滑入，dir=0 只淡入（首次进入）。
+     * 四个属性错开收尾（淡入最快、放大最慢），滑入有了"甩尾"的余韵，不会同一瞬间全部停住。
      */
     private void playSettingsPanelIn(Node panel, double dir) {
         panel.setOpacity(0);
-        panel.setScaleX(0.985);
-        panel.setScaleY(0.985);
-        panel.setTranslateX(30 * dir);
-        panel.setTranslateY(10);
+        panel.setScaleX(0.98);
+        panel.setScaleY(0.98);
+        panel.setTranslateX(44 * dir);
+        panel.setTranslateY(14);
         Timeline in = new Timeline(
                 new KeyFrame(Duration.ZERO,
                         new KeyValue(panel.opacityProperty(), 0),
-                        new KeyValue(panel.scaleXProperty(), 0.985),
-                        new KeyValue(panel.scaleYProperty(), 0.985),
-                        new KeyValue(panel.translateXProperty(), 30 * dir),
-                        new KeyValue(panel.translateYProperty(), 10)),
-                new KeyFrame(Duration.millis(300),
-                        new KeyValue(panel.opacityProperty(), 1.0, Interpolator.EASE_OUT),
-                        new KeyValue(panel.scaleXProperty(), 1.0, Interpolator.EASE_OUT),
-                        new KeyValue(panel.scaleYProperty(), 1.0, Interpolator.EASE_OUT),
-                        new KeyValue(panel.translateXProperty(), 0.0, Interpolator.EASE_OUT),
-                        new KeyValue(panel.translateYProperty(), 0.0, Interpolator.EASE_OUT)));
+                        new KeyValue(panel.scaleXProperty(), 0.98),
+                        new KeyValue(panel.scaleYProperty(), 0.98),
+                        new KeyValue(panel.translateXProperty(), 44 * dir),
+                        new KeyValue(panel.translateYProperty(), 14)),
+                new KeyFrame(Duration.millis(240),
+                        new KeyValue(panel.opacityProperty(), 1.0, Interpolator.EASE_OUT)),
+                new KeyFrame(Duration.millis(380),
+                        new KeyValue(panel.translateYProperty(), 0.0, Interpolator.EASE_OUT)),
+                new KeyFrame(Duration.millis(480),
+                        new KeyValue(panel.translateXProperty(), 0.0, Interpolator.EASE_OUT)),
+                new KeyFrame(Duration.millis(560),
+                        new KeyValue(panel.scaleXProperty(), 1.0, Interpolator.EASE_BOTH),
+                        new KeyValue(panel.scaleYProperty(), 1.0, Interpolator.EASE_BOTH)));
         in.setOnFinished(e -> { panel.setTranslateX(0); panel.setTranslateY(0); });
+        settingsSwitchInTL = in;
         in.play();
     }
 
     // ===== 播放设置 =====
-    private ScrollPane createPlaybackSettingsPanel() {
+    private StackPane createPlaybackSettingsPanel() {
         VBox content = new VBox(14);
         content.setPadding(new Insets(20, 24, 20, 24));
 
@@ -6642,8 +8270,8 @@ public class PlayerApp extends Application {
             if (audioPlayer != null) audioPlayer.setHighQuality(high);
             saveSettings();
             System.out.println("[settings] 音频质量 → " + v);
-            // 音频已下载到本地，改设置不会影响当前曲目，需重新拉取才生效
-            if (currentBvid != null && audioPlayer != null) {
+            // 音频已下载到本地，改设置不会影响当前曲目，需重新拉取才生效（本地歌曲不涉及音质档位）
+            if (currentBvid != null && audioPlayer != null && !currentBvid.startsWith("local:")) {
                 audioPlayer.playBvid(currentBvid);
                 setPlayIcon(true);
             }
@@ -6651,12 +8279,12 @@ public class PlayerApp extends Application {
 
         content.getChildren().addAll(
                 createSettingsCard("播放",
-                        createSettingRow("自动播放", "打开程序时自动播放上一首歌曲", autoPlayBox),
-                        createSettingRow("循环模式", "单曲循环 / 列表循环 / 随机播放", loopCombo),
-                        createSettingRow("默认音量", "启动时的默认音量", volumeSlider)
+                        createSettingRow("启动时自动播放", "", autoPlayBox),
+                        createSettingRow("循环模式", "", loopCombo),
+                        createSettingRow("默认音量", "", volumeSlider)
                 ),
                 createSettingsCard("音频",
-                        createSettingRow("音频质量", "优先高音质或标准音质", qualityCombo)
+                        createSettingRow("音频质量", "", qualityCombo)
                 )
         );
         content.getChildren().add(0, buildResetBar("播放设置", this::resetPlaybackSettings));
@@ -6664,7 +8292,7 @@ public class PlayerApp extends Application {
     }
 
     // ===== 歌词设置 =====
-    private ScrollPane createLyricsSettingsPanel() {
+    private StackPane createLyricsSettingsPanel() {
         VBox content = new VBox(14);
         content.setPadding(new Insets(20, 24, 20, 24));
 
@@ -6956,34 +8584,34 @@ public class PlayerApp extends Application {
 
         content.getChildren().addAll(
                 createSettingsCard("显示",
-                        createSettingRow("播放页显示", "设置播放页右侧区域显示歌词或播放列表", displayCombo)
+                        createSettingRow("播放页显示", "", displayCombo)
                 ),
                 createSettingsCard("歌词来源",
-                        createSettingRow("优先级", "按列表顺序依次尝试获取歌词，前一个来源失败则自动尝试下一个", sourceCombo)
+                        createSettingRow("优先级", "", sourceCombo)
                 ),
                 createSettingsCard("歌词样式",
-                        createSettingRow("中文字体", "歌词中文字符使用的字体（英文及拉丁字符使用英文字体）", fontCnCombo),
-                        createSettingRow("英文字体", "歌词英文及拉丁字符使用的字体", fontEnCombo),
-                        createSettingRow("字体大小", "歌词文字大小，单位为像素", fontSizeBox),
-                        createSettingRow("加粗", "使非高亮歌词行也采用粗体（当前播放行始终加粗）", boldBox)
+                        createSettingRow("中文字体", "", fontCnCombo),
+                        createSettingRow("英文字体", "", fontEnCombo),
+                        createSettingRow("字体大小", "", fontSizeBox),
+                        createSettingRow("加粗", "", boldBox)
                 ),
                 createSettingsCard("3D 歌词",
-                        createSettingRow("桌面歌词悬浮窗", "开启后在桌面显示独立的 3D 歌词悬浮窗，随播放进度滚动，且可穿透鼠标点击", rendererBox),
-                        createSettingRow("显示屏幕", "多屏时选择 3D 歌词悬浮窗显示在哪块屏幕", screenCombo),
-                        createSettingRow("配色方案", "3D 歌词当前行颜色（随背景明暗平滑过渡）与光晕色，颜色定义在 lyric3d_colors.json", d3ColorCombo),
-                        createSettingRow("水平位置", "拖动滑块调整歌词的水平位置", anchorRow),
-                        createSettingRow("倾角自适应", "开启后倾角与位置偏移由歌词的水平位置决定：靠左/靠右为完整 3D 弧面，移到中间平滑变为无旋转、无位置偏移；手动「透视倾角」调节将被禁用", autoFlipBox),
-                        createSettingRow("透视倾角", "3D 纵深效果的旋转角度（单位：度）", rotateZBox),
-                        createSettingRow("远端最小缩放", "远处歌词的最小缩放比例", minScaleBox),
-                        createSettingRow("放大增益", "远处歌词随距离放大的强度", boostBox),
-                        createSettingRow("影响行数", "参与 3D 过渡效果的临近歌词行数", affectBox),
-                        createSettingRow("过渡范围", "高亮状态向外过渡所覆盖的歌词行数范围", transBox),
-                        createSettingRow("缓动指数", "控制缩放与高亮过渡的缓动曲线指数", zoomBox),
-                        createSettingRow("高亮缩放", "当前播放行相对于普通行的放大倍数", scaleBigBox),
-                        createSettingRow("普通缩放", "非当前播放行的基础缩放比例", scaleSmallBox),
-                        createSettingRow("描边", "歌词文字描边宽度（设为 0 关闭），用于在复杂背景下勾勒文字轮廓、提升可读性", strokeBox),
-                        createSettingRow("描边自动反色", "开启后根据背景明暗自动选择描边颜色；关闭则描边固定为比文字略深的颜色", strokeAutoBox),
-                        createSettingRow("上下高斯模糊", "开启后当前行上下的歌词按距离做高斯模糊；关闭则只保留缩放与透明度层次", blurBox)
+                        createSettingRow("桌面歌词悬浮窗", "", rendererBox),
+                        createSettingRow("显示屏幕", "", screenCombo),
+                        createSettingRow("配色方案", "", d3ColorCombo),
+                        createSettingRow("水平位置", "", anchorRow),
+                        createSettingRow("倾角自适应", "", autoFlipBox),
+                        createSettingRow("透视倾角", "", rotateZBox),
+                        createSettingRow("远端最小缩放", "", minScaleBox),
+                        createSettingRow("放大增益", "", boostBox),
+                        createSettingRow("影响行数", "", affectBox),
+                        createSettingRow("过渡范围", "", transBox),
+                        createSettingRow("缓动指数", "", zoomBox),
+                        createSettingRow("高亮缩放", "", scaleBigBox),
+                        createSettingRow("普通缩放", "", scaleSmallBox),
+                        createSettingRow("描边", "", strokeBox),
+                        createSettingRow("描边自动反色", "", strokeAutoBox),
+                        createSettingRow("上下高斯模糊", "", blurBox)
                 )
         );
         content.getChildren().add(0, buildResetBar("歌词设置", this::resetLyricsSettings));
@@ -8730,7 +10358,7 @@ public class PlayerApp extends Application {
         cancelBtn.setStyle("-fx-background-color:" + C_BTN_BG + ";-fx-text-fill:" + C_TEXT
                 + ";-fx-background-radius:6;-fx-padding:6 16;");
         attachButtonFx(cancelBtn);
-        Button okBtn = new Button("验证并保存");
+        Button okBtn = new Button("保存");
         okBtn.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-text-fill:white"
                 + ";-fx-background-radius:6;-fx-padding:6 16;");
         attachButtonFx(okBtn);
@@ -8784,26 +10412,26 @@ public class PlayerApp extends Application {
         dlg.showAndWait();
     }
 
-    private ScrollPane createAccountSettingsPanel() {
+    private StackPane createAccountSettingsPanel() {
         VBox content = new VBox(14);
         content.setPadding(new Insets(20, 24, 20, 24));
 
         accountStatusLabel = new Label();
         refreshAccountStatus();
 
-        Button loginBtn = new Button("登录 B 站");
+        Button loginBtn = new Button("登录");
         loginBtn.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-text-fill:white"
                 + ";-fx-background-radius:6;-fx-padding:6 16;");
         attachButtonFx(loginBtn);
         loginBtn.setOnAction(e -> openBiliLogin());
 
-        Button cookieBtn = new Button("手动设置");
+        Button cookieBtn = new Button("设置");
         cookieBtn.setStyle("-fx-background-color:" + C_BTN_BG + ";-fx-text-fill:" + C_PRIMARY
                 + ";-fx-background-radius:6;-fx-padding:6 14;");
         attachButtonFx(cookieBtn);
         cookieBtn.setOnAction(e -> openManualCookieDialog());
 
-        Button logoutBtn = new Button("退出登录");
+        Button logoutBtn = new Button("退出");
         logoutBtn.setStyle("-fx-background-color:" + C_BTN_BG + ";-fx-text-fill:" + C_SUB
                 + ";-fx-background-radius:6;-fx-padding:6 14;");
         attachButtonFx(logoutBtn);
@@ -8823,10 +10451,10 @@ public class PlayerApp extends Application {
 
         content.getChildren().addAll(
                 createSettingsCard("B 站账号",
-                        createSettingRow("登录状态", "登录后方可使用收藏夹、追番等功能", accountStatusLabel),
-                        createSettingRow("扫码登录", "弹出二维码窗口，扫码成功后自动保存登录凭据（Cookie）", loginBtn),
-                        createSettingRow("手动 Cookie", "无法扫码或登录过期时，可手动粘贴 Cookie 登录", cookieBtn),
-                        createSettingRow("退出登录", "清除本机保存的登录凭据（Cookie）", logoutBtn)
+                        createSettingRow("登录状态", "", accountStatusLabel),
+                        createSettingRow("扫码登录", "", loginBtn),
+                        createSettingRow("手动 Cookie", "", cookieBtn),
+                        createSettingRow("退出登录", "", logoutBtn)
                 )
         );
         content.getChildren().add(0, buildResetBar("账号管理", null));
@@ -8957,7 +10585,7 @@ public class PlayerApp extends Application {
         playSettingsPanelIn(fresh, 0);
     }
 
-    private ScrollPane createAppearanceSettingsPanel() {
+    private StackPane createAppearanceSettingsPanel() {
         VBox content = new VBox(14);
         content.setPadding(new Insets(20, 24, 20, 24));
 
@@ -9048,29 +10676,96 @@ public class PlayerApp extends Application {
                 });
         blueBlurRef[0] = getSliderFromStyledBox(blueBlurBox);
 
+        // 自定义背景图片（PCL 风格）：用户把图片放进 backgrounds 文件夹，这里直接下拉选择
+        // 自定义背景图片（PCL 风格）：图片放进软件目录的 backgrounds 文件夹，启动时随机选一张
+        String plainBtnStyle = "-fx-background-color:" + C_BTN_BG + ";-fx-text-fill:" + C_PRIMARY
+                + ";-fx-background-radius:6;-fx-padding:6 14;";
+        Label bgImgName = new Label();
+        bgImgName.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        bgImgName.setMaxWidth(190);
+        Runnable refreshBgName = () -> {
+            if (backgroundImagePath != null && new File(backgroundImagePath).isFile()) {
+                bgImgName.setText(new File(backgroundImagePath).getName());
+            } else {
+                File[] fs = backgroundImageFiles();
+                bgImgName.setText(fs == null || fs.length == 0 ? "文件夹里还没有图片" : "启动时随机选一张");
+            }
+        };
+        refreshBgName.run();
+        Button bgFolderBtn = new Button("打开");
+        bgFolderBtn.setStyle(plainBtnStyle);
+        attachButtonFx(bgFolderBtn);
+        bgFolderBtn.setOnAction(e -> {
+            File dir = new File(BG_DIR);
+            if (!dir.exists() && !dir.mkdirs()) {
+                showSimpleAlert("无法创建背景图片文件夹：" + BG_DIR);
+                return;
+            }
+            openInExplorer(dir);
+        });
+        Button bgShuffleBtn = new Button("换一张");
+        bgShuffleBtn.setStyle(plainBtnStyle);
+        attachButtonFx(bgShuffleBtn);
+        bgShuffleBtn.setOnAction(e -> {
+            applyBackgroundFromDisk(true);
+            refreshBgName.run();
+        });
+        HBox bgImgBox = new HBox(8, bgImgName, bgFolderBtn, bgShuffleBtn);
+        bgImgBox.setAlignment(Pos.CENTER_RIGHT);
+
+        final Slider[] bgImgOpacityRef = new Slider[1];
+        Node bgImgOpacityBox = styleSettingsSlider(0, 100, bgImageOpacity,
+                v -> {
+                    bgImageOpacity = v.intValue();
+                    if (bgImageLayer != null) bgImageLayer.setOpacity(bgImageOpacity / 100.0);
+                },
+                () -> {
+                    bgImageOpacity = (int) bgImgOpacityRef[0].getValue();
+                    applyCustomBackgroundImage();
+                    saveSettings();
+                    System.out.println("[settings] 背景图片不透明度 → " + bgImageOpacity);
+                });
+        bgImgOpacityRef[0] = getSliderFromStyledBox(bgImgOpacityBox);
+
+        final Slider[] bgImgBlurRef = new Slider[1];
+        Node bgImgBlurBox = styleSettingsSlider(0, 30, bgImageBlur,
+                v -> {
+                    bgImageBlur = v.intValue();
+                    drawBackgroundImage();
+                },
+                () -> {
+                    bgImageBlur = (int) bgImgBlurRef[0].getValue();
+                    drawBackgroundImage();
+                    saveSettings();
+                });
+        bgImgBlurRef[0] = getSliderFromStyledBox(bgImgBlurBox);
+
         content.getChildren().addAll(
                 buildThemePickerCard(),
                 createSettingsCard("顶栏（磨砂玻璃）",
-                        createSettingRow("顶栏不透明度", "设置顶栏不透明度，越低越通透、磨砂感越明显", opacityBar),
-                        createSettingRow("磨砂强度", "顶栏磨砂颗粒强度，0 表示无效果，数值越大颗粒越明显（仅作用于顶栏）", grainBar)
+                        createSettingRow("顶栏不透明度", "", opacityBar),
+                        createSettingRow("磨砂强度", "", grainBar)
                 ),
                 createSettingsCard("背景",
-                        createSettingRow("浅蓝背景不透明度", "调整浅蓝背景的不透明度，越低则蓝色越淡、越透出白色底，与顶栏相互独立", blueBox),
-                        createSettingRow("浅蓝背景模糊", "浅蓝背景的高斯模糊强度，0 表示清晰无模糊，数值越大过渡越柔和（独立于顶栏磨砂）", blueBlurBox),
-                        createSettingRow("播放页毛玻璃卡片", "开启后播放页卡片背后的桌面区域应用毛玻璃模糊效果（仅 Windows 有效，关闭则恢复浅蓝背景）",
+                        createSettingRow("背景图片", "", bgImgBox),
+                        createSettingRow("背景图片不透明度", "", bgImgOpacityBox),
+                        createSettingRow("背景图片模糊", "", bgImgBlurBox),
+                        createSettingRow("浅蓝背景不透明度", "", blueBox),
+                        createSettingRow("浅蓝背景模糊", "", blueBlurBox),
+                        createSettingRow("播放页毛玻璃卡片", "",
                                 createCustomCheckBox(cardBlurEnabled, v -> {
                                     cardBlurEnabled = v;
                                     saveSettings();
                                     updateCardBlur();
                                 })),
-                        createSettingRow("白色背景不透明度", "白色背景层的不透明度，越低越通透，桌面从白色底透出（与浅蓝层叠加）", whiteBox)
+                        createSettingRow("白色背景不透明度", "", whiteBox)
                 ),
                 createSettingsCard("窗口",
-                        createSettingRow("窗口不透明度", "设置整个窗口的不透明度", opacityBox),
-                        createSettingRow("圆角半径", "窗口圆角的大小", radiusBox)
+                        createSettingRow("窗口不透明度", "", opacityBox),
+                        createSettingRow("圆角半径", "", radiusBox)
                 ),
                 createSettingsCard("封面",
-                        createSettingRow("封面圆角", "视频封面的圆角半径", coverBox)
+                        createSettingRow("封面圆角", "", coverBox)
                 )
         );
         content.getChildren().add(0, buildResetBar("外观设置", this::resetAppearanceSettings));
@@ -9078,16 +10773,16 @@ public class PlayerApp extends Application {
     }
 
     // ===== 关于 =====
-    private ScrollPane createAboutSettingsPanel() {
+    private StackPane createAboutSettingsPanel() {
         VBox content = new VBox(14);
         content.setPadding(new Insets(20, 24, 20, 24));
         content.getChildren().addAll(
                 createSettingsCard("关于",
-                        createSettingRow("程序名称", "plain bmusic player", new Label("")),
-                        createSettingRow("版本", "1.0-SNAPSHOT", new Label("")),
-                        createSettingRow("技术栈", "JavaFX 21 + Maven", new Label("")),
-                        createSettingRow("B站API", "WBI 签名 + 收藏夹", new Label("")),
-                        createSettingRow("歌词来源", "QQ音乐 / 网易云 / 酷狗", new Label(""))
+                        createSettingRow("程序名称", "", valueLabel("Plain BMusic Player")),
+                        createSettingRow("版本", "", valueLabel("1.0-SNAPSHOT")),
+                        createSettingRow("技术栈", "", valueLabel("JavaFX 21 + Maven")),
+                        createSettingRow("B站API", "", valueLabel("WBI 签名 + 收藏夹")),
+                        createSettingRow("歌词来源", "", valueLabel("QQ音乐 / 网易云 / 酷狗"))
                 )
         );
         content.getChildren().add(0, buildResetBar("关于", null));
@@ -9105,7 +10800,7 @@ public class PlayerApp extends Application {
         HBox.setHgrow(spacer, Priority.ALWAYS);
         Label hint = new Label("恢复「" + tabLabel + "」全部设置为默认值");
         hint.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
-        Button reset = new Button("整体重置");
+        Button reset = new Button("重置");
         reset.setStyle("-fx-background-color:" + C_BTN_BG + ";-fx-text-fill:" + C_PRIMARY
                 + ";-fx-background-radius:6;-fx-padding:5 16;-fx-cursor:hand;-fx-font-size:12px;");
         attachButtonFx(reset);
@@ -9179,6 +10874,10 @@ public class PlayerApp extends Application {
         bgBlueBlur = 14;
         whiteBgOpacity = 100;
         cardBlurEnabled = true;
+        backgroundImagePath = null;
+        bgImageOpacity = 100;
+        bgImageBlur = 0;
+        bgSourceImage = null;
         if (!"默认浅蓝".equals(currentThemeName)) applyTheme("默认浅蓝");
         applyWindowOpacity(windowOpacity);
         applyWindowCornerRadius(windowCornerRadius);
@@ -9188,6 +10887,7 @@ public class PlayerApp extends Application {
         applyWhiteBgOpacity();
         applyBgBlueFrost();
         updateCardBlur();
+        applyCustomBackgroundImage();
         refreshRootGlass();
     }
 
@@ -9232,7 +10932,7 @@ public class PlayerApp extends Application {
         syncLyricRenderer();
     }
 
-    private ScrollPane createShortcutSettingsPanel() {
+    private StackPane createShortcutSettingsPanel() {
         VBox content = new VBox(14);
         content.setPadding(new Insets(20, 24, 20, 24));
 
@@ -9283,8 +10983,8 @@ public class PlayerApp extends Application {
         content.getChildren().addAll(
                 createSettingsCard("全局快捷键", rows.toArray(new Node[0])),
                 createSettingsCard("说明",
-                        createSettingRow("生效范围", "即使程序窗口未聚焦也能响应，仅在 Windows 下可用", new Label("")),
-                        createSettingRow("取消绑定", "录制状态下按 Esc 可取消本次录制，再次点击按钮也可退出录制", new Label(""))
+                        createSettingRow("生效范围", "", valueLabel("未聚焦也生效（仅 Windows）")),
+                        createSettingRow("取消绑定", "", valueLabel("按 Esc 取消录制"))
                 )
         );
         content.getChildren().add(0, buildResetBar("快捷键", this::resetShortcutSettings));
@@ -9318,23 +11018,34 @@ public class PlayerApp extends Application {
         card.setEffect(ds);
 
         card.setOnMouseEntered(e -> {
+            // 悬停：阴影先铺开、卡片再轻轻浮起（两条动画错开收尾，浮起更"软"）
+            if (card.getProperties().get("cardHoverTL") instanceof Timeline prev) prev.stop();
             Timeline t = new Timeline(
                     new KeyFrame(Duration.ZERO,
                             new KeyValue(ds.colorProperty(), ds.getColor()),
-                            new KeyValue(ds.radiusProperty(), ds.getRadius())),
-                    new KeyFrame(Duration.millis(200),
+                            new KeyValue(ds.radiusProperty(), ds.getRadius()),
+                            new KeyValue(card.translateYProperty(), card.getTranslateY())),
+                    new KeyFrame(Duration.millis(260),
                             new KeyValue(ds.colorProperty(), Color.web(C_PRIMARY, 0.25), Interpolator.EASE_OUT),
-                            new KeyValue(ds.radiusProperty(), 14.0, Interpolator.EASE_OUT)));
+                            new KeyValue(ds.radiusProperty(), 16.0, Interpolator.EASE_OUT)),
+                    new KeyFrame(Duration.millis(320),
+                            new KeyValue(card.translateYProperty(), -2.0, Interpolator.EASE_BOTH)));
+            card.getProperties().put("cardHoverTL", t);
             t.play();
         });
         card.setOnMouseExited(e -> {
+            if (card.getProperties().get("cardHoverTL") instanceof Timeline prev) prev.stop();
             Timeline t = new Timeline(
                     new KeyFrame(Duration.ZERO,
                             new KeyValue(ds.colorProperty(), ds.getColor()),
-                            new KeyValue(ds.radiusProperty(), ds.getRadius())),
-                    new KeyFrame(Duration.millis(200),
+                            new KeyValue(ds.radiusProperty(), ds.getRadius()),
+                            new KeyValue(card.translateYProperty(), card.getTranslateY())),
+                    new KeyFrame(Duration.millis(280),
                             new KeyValue(ds.colorProperty(), Color.rgb(0, 0, 0, 0.04), Interpolator.EASE_OUT),
-                            new KeyValue(ds.radiusProperty(), 8.0, Interpolator.EASE_OUT)));
+                            new KeyValue(ds.radiusProperty(), 8.0, Interpolator.EASE_OUT)),
+                    new KeyFrame(Duration.millis(340),
+                            new KeyValue(card.translateYProperty(), 0.0, Interpolator.EASE_BOTH)));
+            card.getProperties().put("cardHoverTL", t);
             t.play();
         });
 
@@ -9403,14 +11114,25 @@ public class PlayerApp extends Application {
         HBox.setHgrow(labelBox, Priority.ALWAYS);
         Label titleLabel = new Label(label);
         titleLabel.setStyle("-fx-text-fill:" + C_TEXT + ";-fx-font-size:13px;");
-        Label descLabel = new Label(desc);
-        descLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
-        labelBox.getChildren().addAll(titleLabel, descLabel);
+        labelBox.getChildren().add(titleLabel);
+        // 描述留空时不渲染副标题，行高更紧凑
+        if (desc != null && !desc.isBlank()) {
+            Label descLabel = new Label(desc);
+            descLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+            labelBox.getChildren().add(descLabel);
+        }
 
         HBox controlBox = new HBox(control);
         controlBox.setAlignment(Pos.CENTER_RIGHT);
         row.getChildren().addAll(labelBox, controlBox);
         return row;
+    }
+
+    /** 设置行右侧的纯文本值（不参与交互） */
+    private Label valueLabel(String text) {
+        Label l = new Label(text);
+        l.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:12px;");
+        return l;
     }
 
     // ===== 辅助：ComboBox 快捷创建 =====
@@ -9557,8 +11279,1115 @@ public class PlayerApp extends Application {
         }
     }
 
+    /** 收集文件夹里的音频文件（只看当前层，按文件名排序），供人声分离批量处理 */
+    private static List<File> listAudioFiles(File dir) {        List<File> out = new ArrayList<>();
+        if (dir == null || !dir.isDirectory()) return out;
+        File[] fs = dir.listFiles();
+        if (fs == null) return out;
+        for (File f : fs) {
+            if (!f.isFile()) continue;
+            String n = f.getName().toLowerCase();
+            if (n.endsWith(".mp3") || n.endsWith(".wav") || n.endsWith(".flac") || n.endsWith(".m4a")
+                    || n.endsWith(".aac") || n.endsWith(".ogg")) out.add(f);
+        }
+        out.sort((a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+        return out;
+    }
+
+    // ==================== 剪辑：多片段时间轴 + 波形绘制 + PCM 编辑 ====================
+
+    /** 时间轴上的一个音频片段；pcm 为 44.1k 立体声 float[2][帧] */
+    private static final class ClipSeg {
+        final String name;
+        float[][] pcm;
+
+        ClipSeg(String name, float[][] pcm) {
+            this.name = name;
+            this.pcm = pcm;
+        }
+
+        int frames() {
+            return pcm == null || pcm.length == 0 ? 0 : pcm[0].length;
+        }
+    }
+
+    // 剪辑器状态放实例字段：设置页切走再切回来，时间轴、选区、播放头都还在
+    private final List<ClipSeg> clipSegments = new ArrayList<>();
+    private List<ClipSeg> clipUndo = null;        // 单步撤销快照
+    private float[][] clipClipboard = null;       // 剪贴板（选区副本）
+    private float[][] clipEnv = null;             // 整条时间轴的峰值包络
+    private final double[] clipSel = {0, 0};      // 选区（秒）
+    private double clipPlayHead = -1;             // 播放头（秒），-1 不显示
+    private double clipDragAnchor = -1;           // 拖拽选区锚点（秒），-1 表示没在拖
+    private Canvas clipCanvas = null;             // 当前面板的画布（面板重建会换新的）
+    private Label clipSelLabel = null;
+    private Label clipInfoLabel = null;
+    private Label clipStatusLabel = null;
+    private Button clipPlayBtn = null;
+    private ComboBox<String> clipSegCombo = null;
+    private boolean clipComboSync = false;        // 程序化切换下拉项时跳过回调
+    private String clipTempPath = null;           // 试听用的临时 wav，编辑后失效
+    private boolean clipPreparing = false;        // 正在后台把时间轴落成临时 wav
+    private javafx.scene.media.MediaPlayer clipPlayer = null;
+    private File clipLastDir = null;              // 上次导入/导出的目录
+
+    /** 时间轴总采样数 */
+    private int clipFrames() {
+        int n = 0;
+        for (ClipSeg s : clipSegments) {
+            if (s.frames() > 0) n += s.frames();
+        }
+        return n;
+    }
+
+    private double clipDuration() {
+        return clipFrames() / (double) VocalSeparationService.SAMPLE_RATE;
+    }
+
+    /** 把整条时间轴拼成一个双声道缓冲（包络 / 试听 / 导出都用它） */
+    private float[][] clipCombine() {
+        int n = clipFrames();
+        if (n <= 0) return null;
+        float[][] out = new float[2][n];
+        int off = 0;
+        for (ClipSeg s : clipSegments) {
+            int len = s.frames();
+            if (len <= 0) continue;
+            System.arraycopy(s.pcm[0], 0, out[0], off, len);
+            System.arraycopy(s.pcm[1], 0, out[1], off, len);
+            off += len;
+        }
+        return out;
+    }
+
+    /** 撤销快照：片段对象是新建的，pcm 数组共享（只有静音会换新数组再改） */
+    private List<ClipSeg> clipSnapshot() {
+        List<ClipSeg> snap = new ArrayList<>(clipSegments.size());
+        for (ClipSeg s : clipSegments) snap.add(new ClipSeg(s.name, s.pcm));
+        return snap;
+    }
+
+    /** 每次编辑前调用：先停掉试听，再留一份快照给 Ctrl+Z */
+    private void clipBeginEdit() {
+        stopClipPlayback();
+        clipUndo = clipSnapshot();
+    }
+
+    private void clipUndoLast() {
+        if (clipUndo == null) {
+            clipSetStatus("没有可撤销的编辑");
+            return;
+        }
+        stopClipPlayback();
+        clipSegments.clear();
+        clipSegments.addAll(clipUndo);
+        clipUndo = null;
+        clipSel[0] = clipSel[1] = 0;
+        clipRefresh();
+        clipSetStatus("已撤销上一步编辑");
+    }
+
+    /** 删除时间轴 [from,to) 采样：跨片段都正确，整段被删干净的直接移除 */
+    private void clipDeleteRange(int from, int to) {
+        int total = clipFrames();
+        int f = Math.max(0, Math.min(total, from));
+        int t = Math.max(f, Math.min(total, to));
+        if (t <= f) return;
+        List<ClipSeg> out = new ArrayList<>(clipSegments.size());
+        int off = 0;
+        for (ClipSeg s : clipSegments) {
+            int len = s.frames();
+            int s0 = off;
+            off += len;
+            if (len <= 0) continue;
+            if (off <= f || s0 >= t) {
+                out.add(s);
+                continue;
+            }
+            int a = Math.max(f, s0) - s0;          // 段内删除起点
+            int b = Math.min(t, off) - s0;         // 段内删除终点
+            int keep = len - (b - a);
+            if (keep <= 0) continue;               // 整段都在选区里
+            float[][] pcm = new float[2][keep];
+            for (int c = 0; c < 2; c++) {
+                System.arraycopy(s.pcm[c], 0, pcm[c], 0, a);
+                System.arraycopy(s.pcm[c], b, pcm[c], a, len - b);
+            }
+            out.add(new ClipSeg(s.name, pcm));
+        }
+        clipSegments.clear();
+        clipSegments.addAll(out);
+    }
+
+    /** 裁剪到 [from,to)：先删右边再删左边，先删右侧不会打乱左侧索引 */
+    private void clipCropRange(int from, int to) {
+        clipDeleteRange(to, clipFrames());
+        clipDeleteRange(0, from);
+    }
+
+    /** 把 [from,to) 静音（跨片段） */
+    private void clipMuteRange(int from, int to) {
+        int f = Math.max(0, from);
+        int t = Math.min(clipFrames(), to);
+        if (t <= f) return;
+        int off = 0;
+        for (ClipSeg s : clipSegments) {
+            int len = s.frames();
+            int s0 = off;
+            off += len;
+            if (len <= 0 || off <= f || s0 >= t) continue;
+            int a = Math.max(f, s0) - s0;
+            int b = Math.min(t, off) - s0;
+            // 撤销快照共享 pcm，静音必须换一份新数组再改
+            s.pcm = new float[][]{s.pcm[0].clone(), s.pcm[1].clone()};
+            java.util.Arrays.fill(s.pcm[0], a, b, 0f);
+            java.util.Arrays.fill(s.pcm[1], a, b, 0f);
+        }
+    }
+
+    /** 在 at 采样处插入一段音频（必要时把所在片段切成两段） */
+    private void clipInsert(int at, String name, float[][] pcm) {
+        if (pcm == null || pcm[0].length == 0) return;
+        int pos = Math.max(0, Math.min(clipFrames(), at));
+        List<ClipSeg> out = new ArrayList<>(clipSegments.size() + 2);
+        int off = 0;
+        boolean done = false;
+        for (ClipSeg s : clipSegments) {
+            int len = s.frames();
+            int s0 = off;
+            off += len;
+            if (!done && pos < off) {
+                int cut = pos - s0;
+                if (cut > 0) out.add(new ClipSeg(s.name, clipCrop(s.pcm, 0, cut)));
+                out.add(new ClipSeg(name, pcm));
+                done = true;
+                if (cut < len) out.add(new ClipSeg(s.name, clipCrop(s.pcm, cut, len)));
+            } else {
+                out.add(s);
+            }
+        }
+        if (!done) out.add(new ClipSeg(name, pcm));
+        clipSegments.clear();
+        clipSegments.addAll(out);
+    }
+
+    /** 采样点落在哪个片段（越界返回 -1） */
+    private int clipSegIndexAt(int frame) {
+        int off = 0;
+        for (int i = 0; i < clipSegments.size(); i++) {
+            int len = clipSegments.get(i).frames();
+            if (frame < off + len) return i;
+            off += len;
+        }
+        return -1;
+    }
+
+    /** 片段 i 在时间轴上的起点（秒） */
+    private double clipSegStart(int index) {
+        int off = 0;
+        for (int i = 0; i < index && i < clipSegments.size(); i++) off += clipSegments.get(i).frames();
+        return off / (double) VocalSeparationService.SAMPLE_RATE;
+    }
+
+    private String clipSegLabel(int i) {
+        ClipSeg s = clipSegments.get(i);
+        String n = s.name;
+        if (n.length() > 16) n = n.substring(0, 15) + "…";
+        return (i + 1) + ". " + n + " · " + fmtClipTime(s.frames() / (double) VocalSeparationService.SAMPLE_RATE);
+    }
+
+    private int clipSelFrom() {
+        return Math.max(0, Math.min(clipFrames(),
+                (int) Math.round(Math.min(clipSel[0], clipSel[1]) * VocalSeparationService.SAMPLE_RATE)));
+    }
+
+    private int clipSelTo() {
+        return Math.max(0, Math.min(clipFrames(),
+                (int) Math.round(Math.max(clipSel[0], clipSel[1]) * VocalSeparationService.SAMPLE_RATE)));
+    }
+
+    /** 选区是否够长（≥100 采样，约 2ms），用来挡掉单击误操作 */
+    private boolean clipHasSelection() {
+        return clipSelTo() - clipSelFrom() >= 100;
+    }
+
+    /** 编辑后统一收尾：重算包络、同步下拉与文案、重绘 */
+    private void clipRefresh() {
+        clipEnv = clipEnvelope(clipCombine(), 2000);
+        double dur = clipDuration();
+        clipSel[0] = Math.max(0, Math.min(dur, clipSel[0]));
+        clipSel[1] = Math.max(0, Math.min(dur, clipSel[1]));
+        if (clipPlayHead > dur) clipPlayHead = dur;
+        clipTempPath = null;      // 内容变了，上次试听的临时文件作废
+        refreshClipCombo();
+        updateClipLabels();
+        clipDraw();
+    }
+
+    private void updateClipLabels() {
+        double dur = clipDuration();
+        if (clipInfoLabel != null) {
+            clipInfoLabel.setText(clipSegments.isEmpty()
+                    ? "未导入音频"
+                    : clipSegments.size() + " 个片段 · 总长 " + fmtClipTime(dur));
+        }
+        if (clipSelLabel == null) return;
+        if (dur <= 0) {
+            clipSelLabel.setText("点右上角「导入音频」把歌排进时间轴（支持一次选多个）");
+            return;
+        }
+        double a = Math.min(clipSel[0], clipSel[1]), b = Math.max(clipSel[0], clipSel[1]);
+        if (b - a < 0.01) {
+            clipSelLabel.setText("总长 " + fmtClipTime(dur)
+                    + (clipPlayHead >= 0 ? " · 播放头 " + fmtClipTime(clipPlayHead) : " · 在波形上拖拽选择片段"));
+            return;
+        }
+        clipSelLabel.setText("选区 " + fmtClipTime(a) + " → " + fmtClipTime(b)
+                + "（" + String.format(java.util.Locale.ROOT, "%.2f", b - a) + " 秒）");
+    }
+
+    /** 重建片段下拉框（片段增删/顺序变化后调用） */
+    private void refreshClipCombo() {
+        ComboBox<String> cb = clipSegCombo;
+        if (cb == null) return;
+        clipComboSync = true;
+        cb.getItems().clear();
+        for (int i = 0; i < clipSegments.size(); i++) cb.getItems().add(clipSegLabel(i));
+        clipComboSync = false;
+        clipComboSelectCurrent();
+    }
+
+    /** 把播放头所在片段同步到下拉框（不触发选中回调） */
+    private void clipComboSelectCurrent() {
+        ComboBox<String> cb = clipSegCombo;
+        if (cb == null || clipSegments.isEmpty()) return;
+        int idx = clipPlayHead >= 0
+                ? clipSegIndexAt((int) Math.round(clipPlayHead * VocalSeparationService.SAMPLE_RATE))
+                : cb.getSelectionModel().getSelectedIndex();
+        if (idx < 0 || idx >= clipSegments.size()) idx = clipSegments.size() - 1;
+        if (idx == cb.getSelectionModel().getSelectedIndex()) return;
+        clipComboSync = true;
+        cb.getSelectionModel().select(idx);
+        clipComboSync = false;
+    }
+
+    private void clipSetStatus(String text) {
+        if (clipStatusLabel != null) clipStatusLabel.setText(text == null ? "" : text);
+    }
+
+    /** 停掉试听（面板重建、编辑、撤销时都要先停） */
+    private void stopClipPlayback() {
+        clipPreparing = false;
+        javafx.scene.media.MediaPlayer mp = clipPlayer;
+        clipPlayer = null;
+        if (mp != null) {
+            try {
+                mp.stop();
+                mp.dispose();
+            } catch (Exception ignored) {
+            }
+        }
+        if (clipPlayBtn != null) clipPlayBtn.setText("试听");
+    }
+
+    /** 试听：有选区就播选区，没有就从播放头播到结尾，再没有就从头播 */
+    private void clipTogglePlay() {
+        if (clipPlayer != null) {
+            stopClipPlayback();
+            clipSetStatus("已停止试听");
+            return;
+        }
+        if (clipPreparing) {          // 正在准备临时文件时再按一次 = 取消
+            clipPreparing = false;
+            clipSetStatus("已取消试听");
+            return;
+        }
+        float[][] buf = clipCombine();
+        if (buf == null) {
+            clipSetStatus("请先导入音频");
+            return;
+        }
+        double dur = buf[0].length / (double) VocalSeparationService.SAMPLE_RATE;
+        final double from, to;
+        if (clipHasSelection()) {
+            from = Math.min(clipSel[0], clipSel[1]);
+            to = Math.min(dur, Math.max(clipSel[0], clipSel[1]));
+        } else if (clipPlayHead >= 0 && clipPlayHead < dur) {
+            from = clipPlayHead;
+            to = dur;
+        } else {
+            from = 0;
+            to = dur;
+        }
+        String path = clipTempPath;
+        if (path != null && Files.isRegularFile(Paths.get(path))) {
+            startClipPlayer(path, from, to);
+            return;
+        }
+        // 时间轴可能很长：先把当前内容落成临时 wav（后台写，别卡界面）
+        clipPreparing = true;
+        clipSetStatus("正在准备试听…（再按一次空格可取消）");
+        new Thread(() -> {
+            try {
+                File tmp = File.createTempFile("pcl-clip-", ".wav");
+                tmp.deleteOnExit();
+                WavUtil.write16(tmp, buf, VocalSeparationService.SAMPLE_RATE);
+                final String p = tmp.getAbsolutePath();
+                Platform.runLater(() -> {
+                    if (!clipPreparing) return;
+                    clipPreparing = false;
+                    clipTempPath = p;
+                    startClipPlayer(p, from, to);
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> {
+                    clipPreparing = false;
+                    clipSetStatus("试听失败：" + ex.getMessage());
+                });
+            }
+        }, "clip-preview").start();
+    }
+
+    /** 用落成临时 wav 的当前时间轴起播（from..to 秒） */
+    private void startClipPlayer(String path, double from, double to) {
+        try {
+            if (audioPlayer != null && audioPlayer.isPlaying()) audioPlayer.pause();   // 别和播放器抢声音
+            final javafx.scene.media.MediaPlayer mp = new javafx.scene.media.MediaPlayer(
+                    new javafx.scene.media.Media(new File(path).toURI().toString()));
+            mp.setStartTime(Duration.seconds(from));
+            mp.setStopTime(Duration.seconds(to));
+            mp.currentTimeProperty().addListener((o, ov, nv) -> {
+                if (clipPlayer != mp) return;
+                clipPlayHead = nv.toSeconds();
+                clipDraw();
+            });
+            mp.setOnEndOfMedia(() -> {
+                mp.stop();
+                mp.dispose();
+                if (clipPlayer != mp) return;
+                clipPlayer = null;
+                clipPlayHead = to;
+                if (clipPlayBtn != null) clipPlayBtn.setText("试听");
+                clipDraw();
+                updateClipLabels();
+            });
+            mp.setOnError(() -> clipSetStatus("试听失败：" + mp.getError()));
+            clipPlayer = mp;
+            clipPlayHead = from;
+            if (clipPlayBtn != null) clipPlayBtn.setText("停止");
+            clipDraw();
+            mp.play();
+        } catch (Exception ex) {
+            clipSetStatus("试听失败：" + ex.getMessage());
+        }
+    }
+
+    // ---------- 波形编辑操作（按钮与快捷键共用） ----------
+
+    private void clipSelectAll() {
+        double dur = clipDuration();
+        if (dur <= 0) return;
+        clipSel[0] = 0;
+        clipSel[1] = dur;
+        updateClipLabels();
+        clipDraw();
+    }
+
+    private void clipClearSelection() {
+        clipSel[0] = clipSel[1] = 0;
+        updateClipLabels();
+        clipDraw();
+    }
+
+    private void clipSetPlayHead(double t) {
+        double dur = clipDuration();
+        if (dur <= 0) return;
+        clipPlayHead = Math.max(0, Math.min(dur, t));
+        clipComboSelectCurrent();
+        updateClipLabels();
+        clipDraw();
+    }
+
+    /** 键盘微调播放头：默认 0.1s，按住 Shift 1s */
+    private void clipNudge(double delta) {
+        double dur = clipDuration();
+        if (dur <= 0) return;
+        double base = clipPlayHead >= 0 ? clipPlayHead : Math.max(clipSel[0], clipSel[1]);
+        clipSetPlayHead(base + delta);
+        clipSetStatus("播放头 " + fmtClipTime(clipPlayHead));
+    }
+
+    private void clipDeleteSelection() {
+        if (clipDuration() <= 0) {
+            clipSetStatus("请先导入音频");
+            return;
+        }
+        if (!clipHasSelection()) {
+            clipSetStatus("先在波形上拖拽一段（双击片段可整段选中）");
+            return;
+        }
+        int from = clipSelFrom(), to = clipSelTo();
+        double at = from / (double) VocalSeparationService.SAMPLE_RATE;
+        clipBeginEdit();
+        clipDeleteRange(from, to);
+        clipSel[0] = clipSel[1] = 0;
+        clipPlayHead = Math.min(at, clipDuration());
+        clipRefresh();
+        clipSetStatus("已删除选中片段（Ctrl+Z 可撤销）");
+    }
+
+    private void clipCropToSelection() {
+        if (clipDuration() <= 0) {
+            clipSetStatus("请先导入音频");
+            return;
+        }
+        if (!clipHasSelection()) {
+            clipSetStatus("先在波形上拖拽一段（双击片段可整段选中）");
+            return;
+        }
+        int from = clipSelFrom(), to = clipSelTo();
+        clipBeginEdit();
+        clipCropRange(from, to);
+        clipSel[0] = 0;
+        clipSel[1] = clipDuration();
+        clipPlayHead = 0;
+        clipRefresh();
+        clipSetStatus("已裁剪到选区，其余内容已丢弃（Ctrl+Z 可撤销）");
+    }
+
+    private void clipMuteSelection() {
+        if (clipDuration() <= 0) {
+            clipSetStatus("请先导入音频");
+            return;
+        }
+        if (!clipHasSelection()) {
+            clipSetStatus("先在波形上拖拽一段");
+            return;
+        }
+        clipBeginEdit();
+        clipMuteRange(clipSelFrom(), clipSelTo());
+        clipRefresh();
+        clipSetStatus("已静音选中片段（Ctrl+Z 可撤销）");
+    }
+
+    private void clipCopySelection() {
+        float[][] buf = clipCombine();
+        if (buf == null) {
+            clipSetStatus("请先导入音频");
+            return;
+        }
+        if (!clipHasSelection()) {
+            clipSetStatus("先在波形上拖拽一段再复制");
+            return;
+        }
+        clipClipboard = clipCrop(buf, clipSelFrom(), clipSelTo());
+        clipSetStatus("已复制 " + fmtClipTime(clipClipboard[0].length / (double) VocalSeparationService.SAMPLE_RATE)
+                + "，按 Ctrl+V 粘贴到播放头处");
+    }
+
+    private void clipCutSelection() {
+        float[][] buf = clipCombine();
+        if (buf == null) {
+            clipSetStatus("请先导入音频");
+            return;
+        }
+        if (!clipHasSelection()) {
+            clipSetStatus("先在波形上拖拽一段再剪切");
+            return;
+        }
+        int from = clipSelFrom(), to = clipSelTo();
+        clipClipboard = clipCrop(buf, from, to);
+        double at = from / (double) VocalSeparationService.SAMPLE_RATE;
+        clipBeginEdit();
+        clipDeleteRange(from, to);
+        clipSel[0] = clipSel[1] = 0;
+        clipPlayHead = Math.min(at, clipDuration());
+        clipRefresh();
+        clipSetStatus("已剪切 " + fmtClipTime(clipClipboard[0].length / (double) VocalSeparationService.SAMPLE_RATE)
+                + "（Ctrl+V 可粘回来）");
+    }
+
+    private void clipPaste() {
+        if (clipClipboard == null || clipClipboard[0].length == 0) {
+            clipSetStatus("剪贴板是空的：先选一段按 Ctrl+C");
+            return;
+        }
+        double dur = clipDuration();
+        double at = clipPlayHead >= 0 ? clipPlayHead
+                : (clipHasSelection() ? Math.min(clipSel[0], clipSel[1]) : dur);
+        clipBeginEdit();
+        clipInsert((int) Math.round(at * VocalSeparationService.SAMPLE_RATE), "粘贴片段", clipClipboard);
+        double len = clipClipboard[0].length / (double) VocalSeparationService.SAMPLE_RATE;
+        clipPlayHead = Math.min(at, clipDuration());
+        clipSel[0] = clipPlayHead;
+        clipSel[1] = Math.min(clipDuration(), clipPlayHead + len);
+        clipRefresh();
+        clipSetStatus("已粘贴 " + fmtClipTime(len) + " 到 " + fmtClipTime(at));
+    }
+
+    /** 调整片段顺序：delta = -1 上移，+1 下移 */
+    private void clipMoveSegment(int delta) {
+        int i = clipSegCombo == null ? -1 : clipSegCombo.getSelectionModel().getSelectedIndex();
+        if (i < 0 || i >= clipSegments.size()) {
+            clipSetStatus("先在下拉框里选一个片段");
+            return;
+        }
+        int j = i + delta;
+        if (j < 0 || j >= clipSegments.size()) {
+            clipSetStatus(delta < 0 ? "已经是第一个片段了" : "已经是最后一个片段了");
+            return;
+        }
+        clipBeginEdit();
+        Collections.swap(clipSegments, i, j);
+        clipPlayHead = clipSegStart(j);
+        clipRefresh();
+        clipSetStatus("已" + (delta < 0 ? "上移" : "下移") + "片段「" + clipSegments.get(j).name + "」（Ctrl+Z 可撤销）");
+    }
+
+    private void clipDeleteSegment() {
+        int i = clipSegCombo == null ? -1 : clipSegCombo.getSelectionModel().getSelectedIndex();
+        if (i < 0 || i >= clipSegments.size()) {
+            clipSetStatus("先在下拉框里选一个片段");
+            return;
+        }
+        String name = clipSegments.get(i).name;
+        double start = clipSegStart(i);
+        clipBeginEdit();
+        clipSegments.remove(i);
+        clipSel[0] = clipSel[1] = 0;
+        clipPlayHead = Math.min(start, clipDuration());
+        clipRefresh();
+        clipSetStatus("已移除片段「" + name + "」（Ctrl+Z 可撤销）");
+    }
+
+    /** 导入音频（可多选）：按选择顺序追加到时间轴末尾 */
+    private void clipImport() {
+        FileChooser fc = new FileChooser();
+        fc.setTitle("导入音频（可多选，按顺序排进时间轴）");
+        if (clipLastDir != null && clipLastDir.isDirectory()) fc.setInitialDirectory(clipLastDir);
+        fc.getExtensionFilters().addAll(
+                new FileChooser.ExtensionFilter("音频", "*.mp3", "*.wav", "*.flac", "*.m4a", "*.aac", "*.ogg"),
+                new FileChooser.ExtensionFilter("全部文件", "*.*"));
+        List<File> files = fc.showOpenMultipleDialog(primaryStage);
+        if (files == null || files.isEmpty()) return;
+        clipLastDir = files.get(0).getParentFile();
+        stopClipPlayback();
+        final int total = files.size();
+        clipSetStatus("正在解析 0/" + total + "…");
+        new Thread(() -> {
+            int ok = 0;
+            StringBuilder fail = new StringBuilder();
+            for (int i = 0; i < total; i++) {
+                File f = files.get(i);
+                final int idx = i + 1;
+                Platform.runLater(() -> clipSetStatus("正在解析 " + idx + "/" + total + "：" + f.getName()));
+                File wav = null;
+                try {
+                    wav = FfmpegUtil.toWavStereo(f);          // 统一转 44.1k 立体声，直接拿到可编辑 PCM
+                    WavUtil.Wav w = WavUtil.read(wav);
+                    int n = w.frames();
+                    float[][] st = new float[2][n];
+                    for (int k = 0; k < n; k++) {
+                        float l = w.channels[0][k];
+                        float r = w.channelCount() > 1 ? w.channels[1][k] : l;
+                        st[0][k] = l;
+                        st[1][k] = r;
+                    }
+                    final String name = f.getName();
+                    // 逐个片段回 UI：不用等全部解析完，时间轴边解析边长
+                    Platform.runLater(() -> {
+                        clipSegments.add(new ClipSeg(name, st));
+                        clipRefresh();
+                    });
+                    ok++;
+                } catch (Exception ex) {
+                    if (fail.length() > 0) fail.append("；");
+                    fail.append(f.getName()).append("：").append(ex.getMessage());
+                } finally {
+                    if (wav != null) {
+                        //noinspection ResultOfMethodCallIgnored
+                        wav.delete();
+                    }
+                }
+            }
+            final int okCount = ok;
+            Platform.runLater(() -> {
+                if (clipSegments.isEmpty()) {
+                    clipSetStatus("解析失败：" + fail);
+                } else {
+                    clipSetStatus("已导入 " + okCount + " 个音频，时间轴 " + clipSegments.size()
+                            + " 段 · 总长 " + fmtClipTime(clipDuration())
+                            + (fail.length() > 0 ? "（失败：" + fail + "）" : ""));
+                }
+            });
+        }, "clip-import").start();
+    }
+
+    /** 导出：有选区导选区，没有就导整条时间轴 */
+    private void clipExport() {
+        float[][] buf = clipCombine();
+        if (buf == null) {
+            clipSetStatus("请先导入音频");
+            return;
+        }
+        int from = clipHasSelection() ? clipSelFrom() : 0;
+        int to = clipHasSelection() ? clipSelTo() : buf[0].length;
+        FileChooser fc = new FileChooser();
+        fc.setTitle("导出剪辑结果");
+        String base = clipSegments.isEmpty() ? "clip" : clipSegments.get(0).name;
+        int dot = base.lastIndexOf('.');
+        if (dot > 0) base = base.substring(0, dot);
+        fc.setInitialFileName(base + "_clip.wav");
+        if (clipLastDir != null && clipLastDir.isDirectory()) fc.setInitialDirectory(clipLastDir);
+        fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("WAV 音频", "*.wav"));
+        File out = fc.showSaveDialog(primaryStage);
+        if (out == null) return;
+        if (!out.getName().toLowerCase().endsWith(".wav")) out = new File(out.getAbsolutePath() + ".wav");
+        final File target = out;
+        final float[][] part = clipCrop(buf, from, to);
+        clipSetStatus("正在导出…");
+        new Thread(() -> {
+            try {
+                WavUtil.write16(target, part, VocalSeparationService.SAMPLE_RATE);
+                Platform.runLater(() -> {
+                    clipLastDir = target.getParentFile();
+                    clipSetStatus("已导出：" + target.getAbsolutePath());
+                });
+            } catch (Exception ex) {
+                Platform.runLater(() -> clipSetStatus("导出失败：" + ex.getMessage()));
+            }
+        }, "clip-export").start();
+    }
+
+    /** 剪辑面板是否正显示在当前页（它的父链要一路挂在当前页上） */
+    private boolean clipPanelActive() {
+        if (clipCanvas == null || clipCanvas.getScene() == null) return false;
+        Node n = clipCanvas;
+        while (n != null) {
+            if (n == currentCenterPage) return true;
+            n = n.getParent();
+        }
+        return false;
+    }
+
+    /** 剪辑器快捷键：只有剪辑面板正显示在当前页时才响应，切走页面就不抢键 */
+    private void handleClipShortcut(KeyEvent e) {
+        if (!clipPanelActive()) return;
+        // 输入框 / 下拉框 / 滑块有自己的按键语义，别抢
+        if (e.getTarget() instanceof TextInputControl
+                || e.getTarget() instanceof ComboBoxBase
+                || e.getTarget() instanceof Slider) return;
+        boolean ctrl = e.isControlDown() || e.isShortcutDown();
+        switch (e.getCode()) {
+            case SPACE -> {
+                clipTogglePlay();
+                e.consume();
+            }
+            case DELETE, BACK_SPACE -> {
+                clipDeleteSelection();
+                e.consume();
+            }
+            case ESCAPE -> {
+                if (clipDuration() > 0) {
+                    clipClearSelection();
+                    clipSetStatus("已取消选区");
+                    e.consume();
+                }
+            }
+            case LEFT -> {
+                clipNudge(e.isShiftDown() ? -1.0 : -0.1);
+                e.consume();
+            }
+            case RIGHT -> {
+                clipNudge(e.isShiftDown() ? 1.0 : 0.1);
+                e.consume();
+            }
+            case HOME -> {
+                clipSetPlayHead(0);
+                e.consume();
+            }
+            case END -> {
+                clipSetPlayHead(clipDuration());
+                e.consume();
+            }
+            case A -> {
+                if (ctrl) {
+                    clipSelectAll();
+                    e.consume();
+                }
+            }
+            case C -> {
+                if (ctrl) {
+                    clipCopySelection();
+                    e.consume();
+                }
+            }
+            case X -> {
+                if (ctrl) {
+                    clipCutSelection();
+                    e.consume();
+                }
+            }
+            case V -> {
+                if (ctrl) {
+                    clipPaste();
+                    e.consume();
+                }
+            }
+            case Z -> {
+                if (ctrl) {
+                    clipUndoLast();
+                    e.consume();
+                }
+            }
+            case S -> {
+                if (ctrl) {
+                    clipExport();
+                    e.consume();
+                }
+            }
+            default -> {
+            }
+        }
+    }
+
+    /** 工具箱「剪辑」卡片：多音频时间轴 + 波形编辑 + 常用剪辑快捷键 */
+    private VBox createClipEditorCard() {
+        String plainBtnStyle = "-fx-background-color:" + C_BTN_BG + ";-fx-text-fill:" + C_PRIMARY
+                + ";-fx-background-radius:6;-fx-padding:6 14;";
+
+        stopClipPlayback();   // 面板重建：先停掉旧试听，避免声音残留
+
+        clipInfoLabel = new Label("");
+        clipInfoLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        clipInfoLabel.setMaxWidth(Double.MAX_VALUE);
+        HBox.setHgrow(clipInfoLabel, Priority.ALWAYS);
+
+        Button clipPickBtn = new Button("导入音频");
+        Button clipClearBtn = new Button("清空时间轴");
+        for (Button b : new Button[]{clipPickBtn, clipClearBtn}) {
+            b.setStyle(plainBtnStyle);
+            attachButtonFx(b);
+        }
+        clipPickBtn.setOnAction(e -> clipImport());
+        clipClearBtn.setOnAction(e -> {
+            if (clipSegments.isEmpty()) {
+                clipSetStatus("时间轴还是空的");
+                return;
+            }
+            clipBeginEdit();
+            clipSegments.clear();
+            clipSel[0] = clipSel[1] = 0;
+            clipPlayHead = -1;
+            clipRefresh();
+            clipSetStatus("时间轴已清空（Ctrl+Z 可撤销）");
+        });
+        HBox clipTopRow = new HBox(10, clipInfoLabel, clipPickBtn, clipClearBtn);
+        clipTopRow.setAlignment(Pos.CENTER_LEFT);
+
+        clipCanvas = new Canvas(560, 132);
+        clipCanvas.setCursor(Cursor.CROSSHAIR);
+        StackPane clipWaveBox = new StackPane(clipCanvas);
+        clipWaveBox.setMinHeight(132);
+        clipWaveBox.setPrefHeight(132);
+        clipWaveBox.setStyle("-fx-background-color:" + rgba(C_PRIMARY, 0.04)
+                + ";-fx-background-radius:8;-fx-border-color:" + theme("cardBorder") + ";-fx-border-radius:8;");
+        clipCanvas.widthProperty().bind(clipWaveBox.widthProperty().subtract(2));
+        clipCanvas.widthProperty().addListener((o, ov, nv) -> clipDraw());
+        clipCanvas.setOnMousePressed(e -> {
+            if (clipSegments.isEmpty()) return;
+            double t = clipTimeAt(e.getX(), clipCanvas.getWidth(), clipDuration());
+            clipDragAnchor = t;
+            clipSel[0] = clipSel[1] = t;
+            clipPlayHead = t;
+            clipComboSelectCurrent();
+            updateClipLabels();
+            clipDraw();
+        });
+        clipCanvas.setOnMouseDragged(e -> {
+            if (clipDragAnchor < 0 || clipSegments.isEmpty()) return;
+            double t = clipTimeAt(e.getX(), clipCanvas.getWidth(), clipDuration());
+            clipSel[0] = Math.min(clipDragAnchor, t);
+            clipSel[1] = Math.max(clipDragAnchor, t);
+            clipPlayHead = t;
+            updateClipLabels();
+            clipDraw();
+        });
+        clipCanvas.setOnMouseReleased(e -> clipDragAnchor = -1);
+        clipCanvas.setOnMouseClicked(e -> {
+            // 双击 = 整段选中：配合「删除 / 上移 / 下移」处理整首歌
+            if (e.getClickCount() < 2 || clipSegments.isEmpty()) return;
+            double t = clipTimeAt(e.getX(), clipCanvas.getWidth(), clipDuration());
+            int i = clipSegIndexAt((int) Math.round(t * VocalSeparationService.SAMPLE_RATE));
+            if (i < 0) i = clipSegments.size() - 1;
+            double s0 = clipSegStart(i);
+            clipSel[0] = s0;
+            clipSel[1] = s0 + clipSegments.get(i).frames() / (double) VocalSeparationService.SAMPLE_RATE;
+            clipPlayHead = s0;
+            clipComboSelectCurrent();
+            updateClipLabels();
+            clipDraw();
+            clipSetStatus("已选中整段「" + clipSegments.get(i).name + "」");
+        });
+
+        Label segTitle = new Label("片段");
+        segTitle.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        clipSegCombo = new ComboBox<>();
+        clipSegCombo.setStyle("-fx-background-radius:6;-fx-pref-width:250;");
+        clipSegCombo.getStyleClass().add("pcl-combo");
+        clipSegCombo.setPromptText("选择片段");
+        bindPopupFade(clipSegCombo);
+        bindComboHoverScale(clipSegCombo);
+        clipSegCombo.getSelectionModel().selectedIndexProperty().addListener((o, ov, nv) -> {
+            if (clipComboSync) return;
+            int i = nv == null ? -1 : nv.intValue();
+            if (i < 0 || i >= clipSegments.size()) return;
+            double s0 = clipSegStart(i);
+            clipPlayHead = s0;
+            clipSel[0] = s0;
+            clipSel[1] = s0 + clipSegments.get(i).frames() / (double) VocalSeparationService.SAMPLE_RATE;
+            updateClipLabels();
+            clipDraw();
+            clipSetStatus("已选中片段「" + clipSegments.get(i).name + "」，可用「上移 / 下移」调顺序");
+        });
+        Button clipSegUpBtn = new Button("上移");
+        Button clipSegDownBtn = new Button("下移");
+        Button clipSegDelBtn = new Button("移除片段");
+        for (Button b : new Button[]{clipSegUpBtn, clipSegDownBtn, clipSegDelBtn}) {
+            b.setStyle(plainBtnStyle);
+            attachButtonFx(b);
+        }
+        clipSegUpBtn.setOnAction(e -> clipMoveSegment(-1));
+        clipSegDownBtn.setOnAction(e -> clipMoveSegment(1));
+        clipSegDelBtn.setOnAction(e -> clipDeleteSegment());
+        HBox clipSegRow = new HBox(8, segTitle, clipSegCombo, clipSegUpBtn, clipSegDownBtn, clipSegDelBtn);
+        clipSegRow.setAlignment(Pos.CENTER_LEFT);
+
+        clipSelLabel = new Label("");
+        clipSelLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+
+        clipPlayBtn = new Button("试听");
+        Button clipDelBtn = new Button("删除选区");
+        Button clipCropBtn = new Button("裁剪到选区");
+        Button clipMuteBtn = new Button("静音选区");
+        Button clipCopyBtn = new Button("复制");
+        Button clipCutBtn = new Button("剪切");
+        Button clipPasteBtn = new Button("粘贴");
+        Button clipUndoBtn = new Button("撤销");
+        Button clipAllBtn = new Button("全选");
+        Button clipClearSelBtn = new Button("取消选区");
+        Button clipExportBtn = new Button("导出");
+        for (Button b : new Button[]{clipPlayBtn, clipDelBtn, clipCropBtn, clipMuteBtn, clipCopyBtn,
+                clipCutBtn, clipPasteBtn, clipUndoBtn, clipAllBtn, clipClearSelBtn}) {
+            b.setStyle(plainBtnStyle);
+            attachButtonFx(b);
+        }
+        clipExportBtn.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-text-fill:white;"
+                + "-fx-background-radius:6;-fx-padding:6 16;");
+        attachButtonFx(clipExportBtn);
+        clipPlayBtn.setOnAction(e -> clipTogglePlay());
+        clipDelBtn.setOnAction(e -> clipDeleteSelection());
+        clipCropBtn.setOnAction(e -> clipCropToSelection());
+        clipMuteBtn.setOnAction(e -> clipMuteSelection());
+        clipCopyBtn.setOnAction(e -> clipCopySelection());
+        clipCutBtn.setOnAction(e -> clipCutSelection());
+        clipPasteBtn.setOnAction(e -> clipPaste());
+        clipUndoBtn.setOnAction(e -> clipUndoLast());
+        clipAllBtn.setOnAction(e -> clipSelectAll());
+        clipClearSelBtn.setOnAction(e -> clipClearSelection());
+        clipExportBtn.setOnAction(e -> clipExport());
+        FlowPane clipActions = new FlowPane(8, 8, clipPlayBtn, clipDelBtn, clipCropBtn, clipMuteBtn,
+                clipCopyBtn, clipCutBtn, clipPasteBtn, clipUndoBtn, clipAllBtn, clipClearSelBtn, clipExportBtn);
+        clipActions.setPrefWrapLength(520);
+
+        Label clipHint = new Label("快捷键：空格 试听/停止 · Ctrl+Z 撤销 · Delete 删除选区 · Ctrl+X/C/V 剪切/复制/粘贴"
+                + " · ←/→ 移动播放头（Shift 大步）· Home/End 首尾 · Esc 取消选区 · Ctrl+S 导出");
+        clipHint.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        clipHint.setWrapText(true);
+
+        clipStatusLabel = new Label("");
+        clipStatusLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
+        clipStatusLabel.setWrapText(true);
+
+        VBox box = new VBox(8, clipTopRow, clipWaveBox, clipSegRow, clipSelLabel, clipActions, clipHint, clipStatusLabel);
+        VBox.setMargin(box, new Insets(10, 0, 0, 0));
+        clipRefresh();     // 用已有状态刷新（切走再切回来时时间轴还在）
+        return box;
+    }
+
+    /** 峰值包络：固定成 2000 个桶，拖拽选区/播放头时重绘只画这几千个桶，不卡 */
+    private static float[][] clipEnvelope(float[][] stereo, int buckets) {
+        float[][] env = new float[2][Math.max(1, buckets)];
+        if (stereo == null || stereo[0].length == 0) return env;
+        int n = stereo[0].length;
+        for (int b = 0; b < buckets; b++) {
+            int s0 = (int) ((long) b * n / buckets);
+            int s1 = (int) ((long) (b + 1) * n / buckets);
+            if (s1 <= s0) s1 = s0 + 1;
+            float min = 0, max = 0;
+            for (int i = s0; i < s1 && i < n; i++) {
+                float v = (stereo[0][i] + stereo[1][i]) * 0.5f;
+                if (v < min) min = v;
+                if (v > max) max = v;
+            }
+            env[0][b] = min;
+            env[1][b] = max;
+        }
+        return env;
+    }
+
+    /** 只保留 [from,to) 这段采样（裁剪 / 拆片段用） */
+    private static float[][] clipCrop(float[][] src, int from, int to) {
+        int n = src[0].length;
+        int a = Math.max(0, Math.min(n, from));
+        int b = Math.max(a + 1, Math.min(n, to));
+        float[][] out = new float[2][b - a];
+        for (int c = 0; c < 2; c++) System.arraycopy(src[c], a, out[c], 0, b - a);
+        return out;
+    }
+
+    /** 画时间轴：刻度尺 + 片段块 + 峰值包络 + 选区 + 播放头 */
+    private void clipDraw() {
+        Canvas canvas = clipCanvas;
+        if (canvas == null) return;
+        double w = canvas.getWidth(), h = canvas.getHeight();
+        if (w < 2 || h < 2) return;
+        GraphicsContext g = canvas.getGraphicsContext2D();
+        g.clearRect(0, 0, w, h);
+        final double rulerH = 20;
+        double top = rulerH, wh = h - rulerH;
+        if (wh < 10) return;
+        double midY = top + wh / 2, amp = wh / 2 - 6;
+        double dur = clipDuration();
+
+        g.setFill(Color.web(theme("cardHover"), 0.55));
+        g.fillRect(0, 0, w, h);
+        g.setFill(Color.web(C_PRIMARY, 0.06));
+        g.fillRect(0, 0, w, rulerH);
+        g.setStroke(Color.web(C_PRIMARY, 0.22));
+        g.setLineWidth(1);
+        g.strokeLine(0, rulerH - 0.5, w, rulerH - 0.5);
+
+        if (dur <= 0) {
+            g.setFill(Color.web(C_SUB, 0.75));
+            g.setFont(Font.font("Microsoft YaHei", 11));
+            g.fillText("还没有音频：点右上角「导入音频」，可一次选多个按顺序排进时间轴", 10, h / 2 + 4);
+            return;
+        }
+
+        // 片段块：交替底色 + 文件名 + 分隔线
+        long total = Math.max(1, clipFrames());
+        int off = 0;
+        g.setFont(Font.font("Microsoft YaHei", 9));
+        for (int i = 0; i < clipSegments.size(); i++) {
+            ClipSeg s = clipSegments.get(i);
+            double x0 = w * off / total;
+            off += s.frames();
+            double x1 = w * off / total;
+            if (i % 2 == 1) {
+                g.setFill(Color.web(C_PRIMARY, 0.045));
+                g.fillRect(x0, top, Math.max(1, x1 - x0), wh);
+            }
+            if (x1 - x0 > 44) {
+                g.setFill(Color.web(C_PRIMARY, 0.55));
+                g.fillText(s.name, x0 + 4, top + 11, x1 - x0 - 8);
+            }
+            if (i > 0) {
+                g.setStroke(Color.web(C_PRIMARY, 0.35));
+                g.strokeLine(x0 + 0.5, top, x0 + 0.5, h);
+            }
+        }
+
+        // 刻度尺：按总时长挑一个"好看"的步长，保证标签不挤
+        double[] steps = {0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600};
+        double step = steps[steps.length - 1];
+        for (double s : steps) {
+            if (s / dur * w >= 64) {
+                step = s;
+                break;
+            }
+        }
+        g.setFont(Font.font("Microsoft YaHei", 9));
+        for (double t = 0; t <= dur + 1e-6; t += step) {
+            double x = Math.min(w - 1, t / dur * w);
+            g.setStroke(Color.web(C_PRIMARY, 0.35));
+            g.strokeLine(x + 0.5, rulerH - 7, x + 0.5, rulerH - 1);
+            g.setStroke(Color.web(C_PRIMARY, 0.07));
+            g.strokeLine(x + 0.5, top, x + 0.5, h);
+            g.setFill(Color.web(C_SUB, 0.95));
+            g.fillText(fmtClipRuler(t), x + 3, 10);
+        }
+
+        // 波形
+        g.setStroke(Color.web(C_PRIMARY, 0.22));
+        g.strokeLine(0, midY, w, midY);
+        float[][] env = clipEnv;
+        if (env != null && env[0].length > 0) {
+            int buckets = env[0].length;
+            g.setStroke(Color.web(C_PRIMARY));
+            for (int x = 0; x < (int) w; x++) {
+                int b0 = (int) ((long) x * buckets / (long) w);
+                int b1 = (int) ((long) (x + 1) * buckets / (long) w);
+                if (b1 <= b0) b1 = b0 + 1;
+                float min = 0, max = 0;
+                for (int b = b0; b < b1 && b < buckets; b++) {
+                    if (env[0][b] < min) min = env[0][b];
+                    if (env[1][b] > max) max = env[1][b];
+                }
+                double y1 = midY - max * amp;
+                double y2 = midY - min * amp;
+                g.strokeLine(x + 0.5, y1, x + 0.5, Math.max(y1 + 0.5, y2));
+            }
+        }
+
+        // 选区 / 播放头
+        double a = Math.min(clipSel[0], clipSel[1]), b = Math.max(clipSel[0], clipSel[1]);
+        if (b - a > 0.001) {
+            double x0 = Math.max(0, Math.min(1, a / dur)) * w;
+            double x1 = Math.max(0, Math.min(1, b / dur)) * w;
+            g.setFill(Color.web(C_PRIMARY, 0.16));
+            g.fillRect(x0, top, Math.max(1, x1 - x0), wh);
+            g.setStroke(Color.web(C_PRIMARY, 0.85));
+            g.strokeLine(x0, 0, x0, h);
+            g.strokeLine(x1, 0, x1, h);
+        }
+        if (clipPlayHead >= 0) {
+            double px = Math.max(0, Math.min(1, clipPlayHead / dur)) * w;
+            g.setStroke(themeColor("dangerClose", 0.9));
+            g.setLineWidth(1.5);
+            g.strokeLine(px, 0, px, h);
+            g.setFill(themeColor("dangerClose", 0.95));
+            g.fillPolygon(new double[]{px - 4, px + 4, px}, new double[]{0, 0, 6}, 3);
+        }
+    }
+
+    /** 刻度尺时间文案：整秒用 m:ss，半秒刻度用 m:ss.S */
+    private static String fmtClipRuler(double sec) {
+        int m = (int) (sec / 60);
+        double s = sec - m * 60.0;
+        if (Math.abs(s - Math.round(s)) < 0.01) {
+            return String.format(java.util.Locale.ROOT, "%d:%02d", m, (int) Math.round(s));
+        }
+        return String.format(java.util.Locale.ROOT, "%d:%04.1f", m, s);
+    }
+
+    /** 画布横坐标 → 时间（秒），越界自动夹到 0..dur */
+    private static double clipTimeAt(double x, double width, double dur) {
+        if (width <= 1 || dur <= 0) return 0;
+        double r = Math.max(0, Math.min(1, x / width));
+        return r * dur;
+    }
+
+    /** 剪辑面板用时间文案：m:ss.SS */
+    private static String fmtClipTime(double sec) {
+        if (sec < 0) sec = 0;
+        int m = (int) (sec / 60);
+        double s = sec - m * 60.0;
+        return String.format(java.util.Locale.ROOT, "%d:%05.2f", m, s);
+    }
+
     /** 工具箱面板：勾选播放页当前收藏夹里的歌曲，批量下载 B 站音频到指定目录 */
-    private ScrollPane createToolboxSettingsPanel() {
+    private StackPane createToolboxSettingsPanel() {
         VBox content = new VBox(14);
         content.setPadding(new Insets(20, 24, 20, 24));
 
@@ -9569,7 +12398,7 @@ public class PlayerApp extends Application {
         Label dirLabel = new Label(currentDownloadDir().getAbsolutePath());
         dirLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
         dirLabel.setMaxWidth(300);
-        Button pickDirBtn = new Button("选择目录");
+        Button pickDirBtn = new Button("选择");
         pickDirBtn.setStyle(plainBtnStyle);
         attachButtonFx(pickDirBtn);
         pickDirBtn.setOnAction(e -> {
@@ -9648,13 +12477,14 @@ public class PlayerApp extends Application {
                 tip.setPadding(new Insets(10, 6, 10, 6));
                 listBox.getChildren().add(tip);
             }
+            animateListRowsIn(listBox);   // 行错峰淡入，载入/刷新时有层次感
             refreshCount[0].run();
         };
 
         Button allBtn = new Button("全选");
         Button invertBtn = new Button("反选");
         Button noneBtn = new Button("全不选");
-        Button refreshBtn = new Button("刷新列表");
+        Button refreshBtn = new Button("刷新");
         for (Button b : new Button[]{allBtn, invertBtn, noneBtn, refreshBtn}) {
             b.setStyle(plainBtnStyle);
             attachButtonFx(b);
@@ -9680,7 +12510,14 @@ public class PlayerApp extends Application {
                 if (t instanceof Runnable r) r.run();
             }
         });
-        refreshBtn.setOnAction(e -> fillList[0].run());
+        // 刷新：先挂一行「载入中」动画给出反馈，再重建列表（同步重建的话什么都看不到）
+        refreshBtn.setOnAction(e -> {
+            listBox.getChildren().setAll(createListLoadingRow("正在载入曲目…"));
+            countLabel.setText("");
+            PauseTransition wait = new PauseTransition(Duration.millis(160));
+            wait.setOnFinished(ev -> fillList[0].run());
+            wait.play();
+        });
 
         Region toolSp = new Region();
         HBox.setHgrow(toolSp, Priority.ALWAYS);
@@ -9693,6 +12530,10 @@ public class PlayerApp extends Application {
         listScroll.setFitToWidth(true);
         listScroll.setPrefViewportHeight(240);
         listScroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;");
+        attachSmoothVerticalScroll(listScroll);   // 曲目列表也走缓动滚动，不再一格格硬跳
+        attachScrollbarAutoFade(listScroll);      // 滚动条静止时半隐，移入列表再淡入
+        StackPane listWrap = wrapWithEdgeFade(listScroll, theme("panel"));   // 列表上下边缘渐隐
+        attachBackToTop(listWrap, listScroll);
 
         // ---- 下载控制 ----
         ProgressBar progress = new ProgressBar(0);
@@ -9705,7 +12546,30 @@ public class PlayerApp extends Application {
         status.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
         status.setWrapText(true);
 
-        Button startBtn = new Button("开始下载");
+        // 下载中的载入动画：主题色圆环持续旋转，和进度条一起提示"正在干活"
+        StackPane dlSpinner = createRingSpinner(15);
+
+        // 状态文字统一走这里：先压暗再淡回，下载时状态频繁刷新也不会生硬跳字
+        java.util.function.Consumer<String> setStatus = msg -> {
+            if (msg.equals(status.getText())) return;
+            status.setText(msg);
+            FadeTransition ft = new FadeTransition(Duration.millis(150), status);
+            ft.setFromValue(0.45);
+            ft.setToValue(1.0);
+            ft.play();
+        };
+
+        // 进度条平滑推进：每首歌是一次小步进，动画过渡比直接赋值顺滑
+        java.util.function.DoubleConsumer setProgress = p -> {
+            Timeline old = (Timeline) progress.getProperties().get("progressTL");
+            if (old != null) old.stop();
+            Timeline anim = new Timeline(new KeyFrame(Duration.millis(220),
+                    new KeyValue(progress.progressProperty(), Math.max(0, Math.min(1, p)), Interpolator.EASE_OUT)));
+            progress.getProperties().put("progressTL", anim);
+            anim.play();
+        };
+
+        Button startBtn = new Button("下载");
         startBtn.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-text-fill:white;"
                 + "-fx-background-radius:6;-fx-padding:6 20;");
         attachButtonFx(startBtn);
@@ -9716,7 +12580,7 @@ public class PlayerApp extends Application {
         cancelBtn.setManaged(false);
         cancelBtn.setOnAction(e -> {
             downloadCancel = true;
-            status.setText("正在停止…");
+            setStatus.accept("正在停止…");
         });
 
         startBtn.setOnAction(e -> {
@@ -9724,17 +12588,19 @@ public class PlayerApp extends Application {
             List<FavVideo> picked = new ArrayList<>();
             for (int i = 0; i < items.size(); i++) if (states.get(i)[0]) picked.add(items.get(i));
             if (picked.isEmpty()) {
-                status.setText("请先勾选要下载的歌曲");
+                setStatus.accept("请先勾选要下载的歌曲");
                 return;
             }
             File dir = currentDownloadDir();
             if (!dir.exists() && !dir.mkdirs()) {
-                status.setText("无法创建目录：" + dir.getAbsolutePath());
+                setStatus.accept("无法创建目录：" + dir.getAbsolutePath());
                 return;
             }
             downloading = true;
             downloadCancel = false;
             startBtn.setDisable(true);
+            startBtn.setText("下载中…");
+            setSpinnerActive(dlSpinner, true);
             cancelBtn.setVisible(true);
             cancelBtn.setManaged(true);
             progress.setVisible(true);
@@ -9751,8 +12617,8 @@ public class PlayerApp extends Application {
                     String name = sanitizeFileName(resolveTitle(v.bvid, v.title));
                     File out = new File(dir, name + ".m4a");
                     javafx.application.Platform.runLater(() -> {
-                        progress.setProgress(idx / (double) picked.size());
-                        status.setText("正在下载 " + (idx + 1) + "/" + picked.size() + "：" + name);
+                        setProgress.accept(idx / (double) picked.size());
+                        setStatus.accept("正在下载 " + (idx + 1) + "/" + picked.size() + "：" + name);
                     });
                     if (out.exists() && out.length() > 0) {
                         skip++;
@@ -9766,10 +12632,12 @@ public class PlayerApp extends Application {
                 javafx.application.Platform.runLater(() -> {
                     downloading = false;
                     startBtn.setDisable(false);
+                    startBtn.setText("下载");
+                    setSpinnerActive(dlSpinner, false);
                     cancelBtn.setVisible(false);
                     cancelBtn.setManaged(false);
-                    progress.setProgress(1);
-                    status.setText((cancelled ? "已取消：" : "完成：")
+                    if (!cancelled) setProgress.accept(1);
+                    setStatus.accept((cancelled ? "已取消：" : "完成：")
                             + "成功 " + fOk + " / 跳过 " + fSkip + " / 失败 " + fFail);
                 });
             }, "music-download").start();
@@ -9777,18 +12645,18 @@ public class PlayerApp extends Application {
 
         // 按钮和进度条单独一行，状态文字放第二行：完成提示带统计信息，
         // 原来挤在同一行会把按钮顶到可视区外
-        HBox actionRow = new HBox(10, startBtn, cancelBtn, progress);
+        HBox actionRow = new HBox(10, startBtn, cancelBtn, progress, dlSpinner);
         actionRow.setAlignment(Pos.CENTER_LEFT);
         VBox downloadBox = new VBox(6, actionRow, status);
         // 与上方曲目列表之间留白，避免按钮贴着列表底边
         VBox.setMargin(downloadBox, new Insets(10, 0, 0, 0));
 
         // ---------- 人声分离 ----------
+        final List<File> sepFiles = new ArrayList<>();   // 待分离队列：单个文件或整个文件夹里的音频
         Label sepFileLabel = new Label("未选择文件");
         sepFileLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
         sepFileLabel.setMaxWidth(220);
-        final File[] pickedAudio = {null};
-        Button pickAudioBtn = new Button("选择文件");
+        Button pickAudioBtn = new Button("选择");
         pickAudioBtn.setStyle(plainBtnStyle);
         attachButtonFx(pickAudioBtn);
         pickAudioBtn.setOnAction(e -> {
@@ -9799,11 +12667,29 @@ public class PlayerApp extends Application {
                     new FileChooser.ExtensionFilter("全部文件", "*.*"));
             File f = fc.showOpenDialog(primaryStage);
             if (f != null) {
-                pickedAudio[0] = f;
+                sepFiles.clear();
+                sepFiles.add(f);
                 sepFileLabel.setText(f.getName());
             }
         });
-        HBox sepFileBox = new HBox(10, sepFileLabel, pickAudioBtn);
+        // 选整个文件夹：把里面的音频一次性加入队列，按文件名顺序批量分离
+        Button pickFolderBtn = new Button("选文件夹");
+        pickFolderBtn.setStyle(plainBtnStyle);
+        attachButtonFx(pickFolderBtn);
+        pickFolderBtn.setOnAction(e -> {
+            javafx.stage.DirectoryChooser dc = new javafx.stage.DirectoryChooser();
+            dc.setTitle("选择要批量分离的文件夹");
+            File cur = currentSeparationOutDir();
+            if (cur.isDirectory()) dc.setInitialDirectory(cur.getParentFile());
+            File dir = dc.showDialog(primaryStage);
+            if (dir == null) return;
+            sepFiles.clear();
+            sepFiles.addAll(listAudioFiles(dir));
+            sepFileLabel.setText(sepFiles.isEmpty()
+                    ? "该文件夹里没有可分离的音频"
+                    : dir.getName() + "（" + sepFiles.size() + " 个音频）");
+        });
+        HBox sepFileBox = new HBox(10, sepFileLabel, pickAudioBtn, pickFolderBtn);
         sepFileBox.setAlignment(Pos.CENTER_RIGHT);
 
         ComboBox<SeparationModel> modelBox = new ComboBox<>();
@@ -9814,10 +12700,10 @@ public class PlayerApp extends Application {
         modelBox.getStyleClass().add("pcl-combo");
         bindPopupFade(modelBox);
         bindComboHoverScale(modelBox);
-        Button modelsDirBtn = new Button("模型目录");
+        Button modelsDirBtn = new Button("目录");
         modelsDirBtn.setStyle(plainBtnStyle);
         attachButtonFx(modelsDirBtn);
-        modelsDirBtn.setOnAction(e -> openInExplorer(separationService.getModelsDirectory().toFile()));
+        modelsDirBtn.setOnAction(e -> openInExplorer(separationService().getModelsDirectory().toFile()));
         Label modelStatus = new Label("");
         modelStatus.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
         modelStatus.setMaxWidth(190);
@@ -9842,7 +12728,7 @@ public class PlayerApp extends Application {
         modelBox.valueProperty().addListener((o, ov, nv) -> {
             sepPanelSelectedModel = nv;
             // 选中未下载的模型自动开始下载；初始进入页面时由下面的 refresh 只显示"点击下载"
-            if (nv != null && !separating && separationService.getModelFile(nv) == null) {
+            if (nv != null && !separating && separationService().getModelFile(nv) == null) {
                 startModelDownload(nv);
             }
             refreshSepModelStatus(nv);
@@ -9853,7 +12739,7 @@ public class PlayerApp extends Application {
         Label sepOutLabel = new Label(currentSeparationOutDir().getAbsolutePath());
         sepOutLabel.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
         sepOutLabel.setMaxWidth(300);
-        Button sepOutBtn = new Button("选择目录");
+        Button sepOutBtn = new Button("选择");
         sepOutBtn.setStyle(plainBtnStyle);
         attachButtonFx(sepOutBtn);
         sepOutBtn.setOnAction(e -> {
@@ -9908,7 +12794,7 @@ public class PlayerApp extends Application {
         sepProgress.setStyle("-fx-accent:" + C_PRIMARY + ";");
         sepProgress.setVisible(false);
         sepProgress.setManaged(false);
-        Button sepStartBtn = new Button("开始分离");
+        Button sepStartBtn = new Button("分离");
         sepStartBtn.setStyle("-fx-background-color:" + C_PRIMARY + ";-fx-text-fill:white;"
                 + "-fx-background-radius:6;-fx-padding:6 20;");
         attachButtonFx(sepStartBtn);
@@ -9921,14 +12807,14 @@ public class PlayerApp extends Application {
         sepCancelBtn.setVisible(false);
         sepCancelBtn.setManaged(false);
         sepCancelBtn.setOnAction(e -> {
-            separationService.cancel();
+            separationService().cancel();
             sepStatus.setText("正在停止…");
         });
 
         sepStartBtn.setOnAction(e -> {
             if (separating) return;
-            if (pickedAudio[0] == null) {
-                sepStatus.setText("请先选择要分离的音频文件");
+            if (sepFiles.isEmpty()) {
+                sepStatus.setText("请先选择要分离的音频文件或文件夹");
                 return;
             }
             SeparationModel model = modelBox.getValue();
@@ -9940,6 +12826,8 @@ public class PlayerApp extends Application {
                 sepStatus.setText("缺少 FFmpeg，请在上方「FFmpeg」一行点「下载」后再试");
                 return;
             }
+            final List<File> queue = new ArrayList<>(sepFiles);
+            final File outDir = currentSeparationOutDir();
             separating = true;
             sepStartBtn.setDisable(true);
             sepCancelBtn.setVisible(true);
@@ -9947,36 +12835,60 @@ public class PlayerApp extends Application {
             sepProgress.setVisible(true);
             sepProgress.setManaged(true);
             sepProgress.setProgress(0);
-            sepStatus.setText("正在分离，首次会加载模型，请稍候…");
-            final File in = pickedAudio[0];
-            final File outDir = currentSeparationOutDir();
+            sepStatus.setText(queue.size() == 1
+                    ? "正在分离，首次会加载模型，请稍候…"
+                    : "开始批量分离 " + queue.size() + " 个文件（首次会加载模型）…");
             new Thread(() -> {
-                try {
-                    VocalSeparationService.Result r = separationService.separate(in, model, outDir,
-                            p -> javafx.application.Platform.runLater(() -> sepProgress.setProgress(p)));
-                    javafx.application.Platform.runLater(() -> {
-                        sepProgress.setProgress(1);
-                        sepStatus.setText("完成：人声 " + r.vocals.getName()
-                                + " ，伴奏 " + r.instrumental.getName()
-                                + "（" + outDir.getAbsolutePath() + "）");
-                    });
-                } catch (InterruptedException ie) {
-                    javafx.application.Platform.runLater(() -> sepStatus.setText("已取消分离"));
-                } catch (Exception ex) {
-                    String msg = ex.getMessage() == null ? ex.toString() : ex.getMessage();
-                    javafx.application.Platform.runLater(() -> sepStatus.setText("失败：" + msg));
-                } finally {
-                    javafx.application.Platform.runLater(() -> {
-                        separating = false;
-                        sepStartBtn.setDisable(false);
-                        sepCancelBtn.setVisible(false);
-                        sepCancelBtn.setManaged(false);
-                    });
+                int ok = 0, fail = 0, consecutiveFail = 0;
+                String lastErr = null;
+                boolean cancelled = false;
+                for (int i = 0; i < queue.size(); i++) {
+                    // 取消可能正好落在两个文件之间：先看一眼标记，别再多处理一首
+                    if (separationService().isCancelled()) { cancelled = true; break; }
+                    File in = queue.get(i);
+                    final int idx = i, total = queue.size();
+                    javafx.application.Platform.runLater(() -> sepStatus.setText(total == 1
+                            ? "正在分离：" + in.getName()
+                            : "正在分离 " + (idx + 1) + "/" + total + "：" + in.getName()));
+                    try {
+                        separationService().separate(in, model, outDir, p -> {
+                            double done = (idx + Math.max(0, Math.min(1, p))) / total;
+                            javafx.application.Platform.runLater(() -> sepProgress.setProgress(done));
+                        });
+                        ok++;
+                        consecutiveFail = 0;
+                    } catch (InterruptedException ie) {
+                        cancelled = true;
+                        break;
+                    } catch (Exception ex) {
+                        fail++;
+                        consecutiveFail++;
+                        lastErr = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+                        if (consecutiveFail >= 3) break;   // 连续失败多半是模型/环境问题，别死磕
+                    }
                 }
+                final int fOk = ok, fFail = fail, fTotal = queue.size();
+                final boolean fCancelled = cancelled;
+                final String fErr = lastErr;
+                javafx.application.Platform.runLater(() -> {
+                    if (!fCancelled) sepProgress.setProgress(1);
+                    if (fCancelled) {
+                        sepStatus.setText("已取消：成功 " + fOk + " / 失败 " + fFail);
+                    } else if (fFail == 0) {
+                        sepStatus.setText("完成：共 " + fOk + " 个文件（" + outDir.getAbsolutePath() + "）");
+                    } else {
+                        sepStatus.setText("完成：成功 " + fOk + " / 失败 " + fFail + "（共 " + fTotal + "）"
+                                + (fErr != null ? "，最后错误：" + fErr : ""));
+                    }
+                    separating = false;
+                    sepStartBtn.setDisable(false);
+                    sepCancelBtn.setVisible(false);
+                    sepCancelBtn.setManaged(false);
+                });
             }, "vocal-separate").start();
         });
 
-        Button resultDirBtn = new Button("结果目录");
+        Button resultDirBtn = new Button("目录");
         resultDirBtn.setStyle(plainBtnStyle);
         attachButtonFx(resultDirBtn);
         resultDirBtn.setOnAction(e -> openInExplorer(currentSeparationOutDir()));
@@ -9985,20 +12897,24 @@ public class PlayerApp extends Application {
         VBox sepBox = new VBox(6, sepActionRow, sepStatus);
         VBox.setMargin(sepBox, new Insets(10, 0, 0, 0));
 
+        // ---------- 剪辑（多片段时间轴） ----------
+        VBox clipBox = createClipEditorCard();
+
         fillList[0].run();
 
         content.getChildren().addAll(
                 createSettingsCard("音乐下载",
-                        createSettingRow("下载目录", "同名文件自动跳过", dirBox),
+                        createSettingRow("下载目录", "", dirBox),
                         toolsBox,
-                        listScroll,
+                        listWrap,
                         downloadBox),
                 createSettingsCard("人声分离",
-                        createSettingRow("音频文件", "支持 mp3 / wav / flac / m4a", sepFileBox),
-                        createSettingRow("输出目录", "人声与伴奏保存位置", sepOutBox),
-                        createSettingRow("FFmpeg", "音频转码工具，缺失时点右侧下载", ffmpegBox),
-                        createSettingRow("模型", "未下载的模型会自动下载", sepModelBox),
-                        sepBox));
+                        createSettingRow("音频文件", "", sepFileBox),
+                        createSettingRow("输出目录", "", sepOutBox),
+                        createSettingRow("FFmpeg", "", ffmpegBox),
+                        createSettingRow("模型", "", sepModelBox),
+                        sepBox),
+                createSettingsCard("剪辑", clipBox));
         return wrapSettingsScroll(content);
     }
 
@@ -10011,14 +12927,14 @@ public class PlayerApp extends Application {
     /** 后台下载模型：线程独立于面板，关掉设置页后继续下，重新进入可恢复显示进度 */
     private void startModelDownload(SeparationModel m) {
         if (m == null) return;
-        if (separationService.getModelFile(m) != null) return;
+        if (separationService().getModelFile(m) != null) return;
         if (!modelDownloading.add(m.fileName())) return;   // 已经在下了
         modelDownloadError.remove(m.fileName());
         modelDownloadProgress.put(m.fileName(), 0.0);
         refreshSepModelStatus(m);
         new Thread(() -> {
             try {
-                separationService.ensureModel(m, p -> {
+                separationService().ensureModel(m, p -> {
                     modelDownloadProgress.put(m.fileName(), p);
                     javafx.application.Platform.runLater(() -> refreshSepModelStatus(m));
                 });
@@ -10037,7 +12953,7 @@ public class PlayerApp extends Application {
     private void refreshSepModelStatus(SeparationModel m) {
         Label lbl = sepModelStatusLabel;
         if (lbl == null || m == null || m != sepPanelSelectedModel) return;
-        if (separationService.getModelFile(m) != null) {
+        if (separationService().getModelFile(m) != null) {
             lbl.setText("已下载");
             lbl.setStyle("-fx-text-fill:" + C_SUB + ";-fx-font-size:11px;");
             lbl.setCursor(Cursor.DEFAULT);
@@ -10058,7 +12974,7 @@ public class PlayerApp extends Application {
     }
 
     // ===== 辅助：包装滚动面板 =====
-    private ScrollPane wrapSettingsScroll(VBox content) {
+    private StackPane wrapSettingsScroll(VBox content) {
         // 背景透明：白底由底层 centerWhiteBg 提供（受白色底不透明度设置控制），
         // ScrollPane 默认浅灰内背景会透出，故显式置透明，不再用不透明 C_PANEL 覆盖
         content.setStyle("-fx-background-color:transparent;");
@@ -10068,7 +12984,8 @@ public class PlayerApp extends Application {
         scroll.setVbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
         scroll.setStyle("-fx-background-color:transparent;-fx-background:transparent;");
         attachSmoothVerticalScroll(scroll);   // 设置页滚动也走平滑动画
-        return scroll;
+        attachScrollbarAutoFade(scroll);      // 滚动条静止时半隐，鼠标移入页面再淡入
+        return wrapWithEdgeFade(scroll, C_PANEL);   // 上下边缘随滚动淡入淡出
     }
 
     // ===== Slider 已播放部分淡蓝色填充（通用版）=====
@@ -10147,10 +13064,11 @@ public class PlayerApp extends Application {
      */
     private void attachButtonFx(Button btn) {
         btn.setCursor(Cursor.HAND);
-        btn.setOnMouseEntered(e -> animateScale(btn, 1.03, 130));
-        btn.setOnMouseExited(e -> animateScale(btn, 1.0, 130));
-        btn.setOnMousePressed(e -> animateScale(btn, 0.96, 70));
-        btn.setOnMouseReleased(e -> animateScale(btn, btn.isHover() ? 1.03 : 1.0, 90));
+        // 幅度略放大、时长放慢：悬停轻轻鼓起，按下有明显但柔和的回弹
+        btn.setOnMouseEntered(e -> animateScale(btn, 1.045, 180));
+        btn.setOnMouseExited(e -> animateScale(btn, 1.0, 200));
+        btn.setOnMousePressed(e -> animateScale(btn, 0.94, 90));
+        btn.setOnMouseReleased(e -> animateScale(btn, btn.isHover() ? 1.045 : 1.0, 130));
     }
 
     private void animateEffectRadius(Button btn, DropShadow sh, double r) {
@@ -10172,14 +13090,14 @@ public class PlayerApp extends Application {
         tl.play();
     }
 
-    // 播放时封面缓慢"呼吸"（1.0↔1.03 循环），悬停时暂停、离开后恢复
+    // 播放时封面缓慢"呼吸"（1.0↔1.018 循环，3.4 秒一个来回），悬停时暂停、离开后恢复
     private void startCoverBreath() {
         if (leftCoverFrame == null) return;
         if (coverBreathTl != null) coverBreathTl.stop();
         coverBreathTl = new Timeline(
                 new KeyFrame(Duration.ZERO, new KeyValue(leftCoverFrame.scaleXProperty(), 1.0), new KeyValue(leftCoverFrame.scaleYProperty(), 1.0)),
-                new KeyFrame(Duration.millis(1800), new KeyValue(leftCoverFrame.scaleXProperty(), 1.0, Interpolator.EASE_BOTH), new KeyValue(leftCoverFrame.scaleYProperty(), 1.0, Interpolator.EASE_BOTH)),
-                new KeyFrame(Duration.millis(3600), new KeyValue(leftCoverFrame.scaleXProperty(), 1.0, Interpolator.EASE_BOTH), new KeyValue(leftCoverFrame.scaleYProperty(), 1.0, Interpolator.EASE_BOTH)));
+                new KeyFrame(Duration.millis(1700), new KeyValue(leftCoverFrame.scaleXProperty(), 1.018, Interpolator.EASE_BOTH), new KeyValue(leftCoverFrame.scaleYProperty(), 1.018, Interpolator.EASE_BOTH)),
+                new KeyFrame(Duration.millis(3400), new KeyValue(leftCoverFrame.scaleXProperty(), 1.0, Interpolator.EASE_BOTH), new KeyValue(leftCoverFrame.scaleYProperty(), 1.0, Interpolator.EASE_BOTH)));
         coverBreathTl.setCycleCount(Timeline.INDEFINITE);
         coverBreathTl.play();
         coverBreathing = true;
@@ -10196,14 +13114,19 @@ public class PlayerApp extends Application {
         else if (!playing && coverBreathing) stopCoverBreath();
     }
 
-    // 切歌时标题/歌手淡入 + 轻微上滑
+    // 切歌时标题/歌手淡入 + 轻微上滑（上浮行程拉大、收尾更慢，换歌更有"落下来"的实感）
     private void animateLeftMetaIn() {
         if (leftInfo == null) return;
         Timeline tl = (Timeline) leftInfo.getProperties().get("metaTL");
         if (tl != null) tl.stop();
         tl = new Timeline(
-                new KeyFrame(Duration.ZERO, new KeyValue(leftInfo.opacityProperty(), 0), new KeyValue(leftInfo.translateYProperty(), 8)),
-                new KeyFrame(Duration.millis(280), new KeyValue(leftInfo.opacityProperty(), 1, Interpolator.EASE_OUT), new KeyValue(leftInfo.translateYProperty(), 0, Interpolator.EASE_OUT)));
+                new KeyFrame(Duration.ZERO,
+                        new KeyValue(leftInfo.opacityProperty(), 0),
+                        new KeyValue(leftInfo.translateYProperty(), 14, Interpolator.EASE_BOTH)),
+                new KeyFrame(Duration.millis(240),
+                        new KeyValue(leftInfo.opacityProperty(), 1, Interpolator.EASE_OUT)),
+                new KeyFrame(Duration.millis(400),
+                        new KeyValue(leftInfo.translateYProperty(), 0, Interpolator.EASE_BOTH)));
         leftInfo.getProperties().put("metaTL", tl);
         tl.play();
     }
@@ -10230,15 +13153,17 @@ public class PlayerApp extends Application {
             bgColor.addListener((obs, o, n) -> applyBackground(n, 14));
             toggle = new ToggleButton(); toggle.setSelected(active); toggle.setVisible(false); toggle.setManaged(false);
             text = new Label(label);
-            text.setStyle("-fx-font-size:13px;-fx-font-weight:" + (active ? "bold" : "normal") + ";");
+            text.setStyle("-fx-font-size:" + scaledPx(13) + "px;-fx-font-weight:" + (active ? "bold" : "normal") + ";");
             text.setTextFill(active ? NAV_TEXT_ACTIVE : NAV_TEXT_INACTIVE);
             if (active) bgColor.set(NAV_BG_ACTIVE);
             getChildren().addAll(text, toggle);
-            setOnMousePressed(e -> e.consume());
+            setOnMousePressed(e -> { animateScale(text, 0.96, 80); e.consume(); });
+            setOnMouseReleased(e -> animateScale(text, isHover() ? 1.05 : 1.0, 150));
             setOnMouseClicked(e -> toggle.setSelected(true));
             toggle.selectedProperty().addListener((obs, o, n) -> animateTo(n));
-            setOnMouseEntered(e -> { if (!toggle.isSelected()) animateBgTo(NAV_BG_HOVER, 160); });
-            setOnMouseExited(e -> { if (!toggle.isSelected()) animateBgTo(NAV_BG_TRANSPARENT, 220); });
+            // 悬停/移出时给文字一点点缩放，配合底色渐变，导航更"活"
+            setOnMouseEntered(e -> { if (!toggle.isSelected()) animateBgTo(NAV_BG_HOVER, 160); animateScale(text, 1.05, 180); });
+            setOnMouseExited(e -> { if (!toggle.isSelected()) animateBgTo(NAV_BG_TRANSPARENT, 220); animateScale(text, 1.0, 200); });
             setCursor(Cursor.HAND);
         }
 
@@ -10248,14 +13173,20 @@ public class PlayerApp extends Application {
         void refreshTheme() {
             boolean active = toggle.isSelected();
             text.setFont(Font.font(Font.getDefault().getFamily(),
-                    active ? FontWeight.BOLD : FontWeight.NORMAL, 13));
+                    active ? FontWeight.BOLD : FontWeight.NORMAL, 13 * uiFontScale));
             text.setTextFill(active ? NAV_TEXT_ACTIVE : NAV_TEXT_INACTIVE);
             bgColor.set(active ? NAV_BG_ACTIVE : NAV_BG_TRANSPARENT);
         }
 
+        /** 窗口尺寸变化后按倍率刷新导航文字字号（字重跟随选中态） */
+        void refreshFontScale(double scale) {
+            text.setFont(Font.font(Font.getDefault().getFamily(),
+                    toggle.isSelected() ? FontWeight.BOLD : FontWeight.NORMAL, 13 * scale));
+        }
+
         private void animateTo(boolean active) {
             Color tBg = active ? NAV_BG_ACTIVE : NAV_BG_TRANSPARENT, tFg = active ? NAV_TEXT_ACTIVE : NAV_TEXT_INACTIVE;
-            text.setFont(Font.font(Font.getDefault().getFamily(), active ? FontWeight.BOLD : FontWeight.NORMAL, 13));
+            text.setFont(Font.font(Font.getDefault().getFamily(), active ? FontWeight.BOLD : FontWeight.NORMAL, 13 * uiFontScale));
             if (anim != null) anim.stop();
             Color sBg = bgColor.get(), sFg = (Color) text.getTextFill();
             anim = new Timeline(new KeyFrame(Duration.ZERO, new KeyValue(bgColor, sBg, Interpolator.EASE_BOTH), new KeyValue(text.textFillProperty(), sFg, Interpolator.EASE_BOTH)), new KeyFrame(Duration.millis(180), new KeyValue(bgColor, tBg, Interpolator.EASE_BOTH), new KeyValue(text.textFillProperty(), tFg, Interpolator.EASE_BOTH)));
@@ -10284,20 +13215,103 @@ public class PlayerApp extends Application {
         }
     }
 
+    // ==================== Cookie 加密存储 ====================
+    /** 加密 cookie 的文件头：带此前缀按密文解析；老版本留下的明文文件读到时自动转成加密 */
+    private static final byte[] COOKIE_MAGIC = {'P', 'C', 'L', 'C', '1'};
+
     private void saveCookie(String cookie) {
         try {
             Path p = Paths.get(COOKIE_FILE);
             Files.createDirectories(p.getParent());
-            Files.writeString(p, cookie);
+            byte[] plain = cookie == null ? new byte[0] : cookie.getBytes(StandardCharsets.UTF_8);
+            byte[] enc = encryptCookie(plain);
+            byte[] out = new byte[COOKIE_MAGIC.length + enc.length];
+            System.arraycopy(COOKIE_MAGIC, 0, out, 0, COOKIE_MAGIC.length);
+            System.arraycopy(enc, 0, out, COOKIE_MAGIC.length, enc.length);
+            Files.write(p, out);
         } catch (Exception e) { System.out.println("⚠ 保存 cookie 失败: " + e.getMessage()); }
     }
 
     private String loadCookie() {
         try {
             Path p = Paths.get(COOKIE_FILE);
-            if (Files.exists(p)) { String c = Files.readString(p); if (c != null && !c.isBlank()) return c; }
-        } catch (Exception e) { System.out.println("⚠ 读取 cookie 失败: " + e.getMessage()); }
+            if (!Files.exists(p)) return null;
+            byte[] raw = Files.readAllBytes(p);
+            if (raw.length == 0) return null;
+            if (hasCookieMagic(raw)) {
+                byte[] enc = Arrays.copyOfRange(raw, COOKIE_MAGIC.length, raw.length);
+                String c = new String(decryptCookie(enc), StandardCharsets.UTF_8);
+                return c.isBlank() ? null : c;
+            }
+            // 老版本明文：读到就顺手转成加密，之后磁盘上不再有明文登录态
+            String legacy = new String(raw, StandardCharsets.UTF_8);
+            if (!legacy.isBlank()) {
+                saveCookie(legacy);
+                System.out.println("[cookie] 已把明文登录态转为加密存储");
+                return legacy;
+            }
+        } catch (Exception e) {
+            System.out.println("⚠ 读取 cookie 失败（可能换了 Windows 用户/机器），请重新登录: " + e.getMessage());
+        }
         return null;
+    }
+
+    private static boolean hasCookieMagic(byte[] raw) {
+        if (raw.length < COOKIE_MAGIC.length) return false;
+        for (int i = 0; i < COOKIE_MAGIC.length; i++) if (raw[i] != COOKIE_MAGIC[i]) return false;
+        return true;
+    }
+
+    /** 加密：Windows 优先用系统 DPAPI（绑定当前用户，复制文件到别的用户/机器解不开）；其它平台退回 AES-GCM */
+    private static byte[] encryptCookie(byte[] plain) throws Exception {
+        if (isWindows()) {
+            try {
+                return com.sun.jna.platform.win32.Crypt32Util.cryptProtectData(plain);
+            } catch (Throwable t) {
+                System.out.println("[cookie] DPAPI 不可用，改用 AES 加密: " + t.getMessage());
+            }
+        }
+        return aesGcm(true, plain);
+    }
+
+    private static byte[] decryptCookie(byte[] enc) throws Exception {
+        if (isWindows()) {
+            try {
+                return com.sun.jna.platform.win32.Crypt32Util.cryptUnprotectData(enc);
+            } catch (Throwable ignore) {
+                // 不是本机/本用户加密的密文，接着用 AES 试一次
+            }
+        }
+        return aesGcm(false, enc);
+    }
+
+    /** AES-GCM：密钥由「用户名 + 系统 + 用户目录」散列得到；输出 iv(12 字节) + 密文（含认证标签） */
+    private static byte[] aesGcm(boolean encrypt, byte[] in) throws Exception {
+        byte[] key = aesCookieKey();
+        javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        if (encrypt) {
+            byte[] iv = new byte[12];
+            new java.security.SecureRandom().nextBytes(iv);
+            c.init(javax.crypto.Cipher.ENCRYPT_MODE, new javax.crypto.spec.SecretKeySpec(key, "AES"),
+                    new javax.crypto.spec.GCMParameterSpec(128, iv));
+            byte[] ct = c.doFinal(in);
+            byte[] out = new byte[iv.length + ct.length];
+            System.arraycopy(iv, 0, out, 0, iv.length);
+            System.arraycopy(ct, 0, out, iv.length, ct.length);
+            return out;
+        }
+        if (in.length <= 12) throw new IllegalArgumentException("cookie 密文过短");
+        byte[] iv = Arrays.copyOf(in, 12);
+        c.init(javax.crypto.Cipher.DECRYPT_MODE, new javax.crypto.spec.SecretKeySpec(key, "AES"),
+                new javax.crypto.spec.GCMParameterSpec(128, iv));
+        return c.doFinal(in, 12, in.length - 12);
+    }
+
+    private static byte[] aesCookieKey() throws Exception {
+        String seed = "pcl-player-cookie-v1|" + System.getProperty("user.name", "")
+                + "|" + System.getProperty("os.name", "") + "|" + System.getProperty("user.home", "");
+        return java.security.MessageDigest.getInstance("SHA-256")
+                .digest(seed.getBytes(StandardCharsets.UTF_8));
     }
 
     // ==================== 播放设置持久化 ====================
@@ -10338,7 +13352,7 @@ public class PlayerApp extends Application {
             lastFolderSeason = Boolean.parseBoolean(prop.getProperty("lastFolderSeason", "false"));
             try { lastFavTab = Integer.parseInt(prop.getProperty("lastFavTab", "0")); }
             catch (NumberFormatException ignore) { lastFavTab = 0; }
-            if (lastFavTab != 0 && lastFavTab != 1) lastFavTab = 0;   // 2=追番追剧不是收藏夹 tab
+            if (lastFavTab != 0 && lastFavTab != 1 && lastFavTab != 3) lastFavTab = 0;   // 2=追番追剧不是收藏夹 tab
 
             // 歌词设置
             String srcLabel = prop.getProperty("lyricSourceOrder", null);
@@ -10354,6 +13368,16 @@ public class PlayerApp extends Application {
             lyricFontCNPath = prop.getProperty("lyricFontCNPath", "");
             lyricFontENPath = prop.getProperty("lyricFontENPath", "");
             lyricBold = Boolean.parseBoolean(prop.getProperty("lyricBold", "true"));
+            // 最近搜索关键词：一行一条（Properties 会自动转义换行）
+            searchHistory.clear();
+            String hist = prop.getProperty("searchHistory", "");
+            if (!hist.isBlank()) {
+                for (String s : hist.split("\\n")) {
+                    String t = s.trim();
+                    if (!t.isEmpty() && !searchHistory.contains(t)) searchHistory.add(t);
+                }
+                while (searchHistory.size() > 10) searchHistory.remove(searchHistory.size() - 1);
+            }
             String colorLabel = prop.getProperty("lyricHighlight", "蓝色");
             if (LYRIC_COLORS.containsKey(colorLabel)) lyricHighlight = LYRIC_COLORS.get(colorLabel);
             useLyricRendererFX = Boolean.parseBoolean(prop.getProperty("useLyricRendererFX", "false"));
@@ -10416,6 +13440,15 @@ public class PlayerApp extends Application {
             if (whiteBgOpacity < 0) whiteBgOpacity = 0;
             if (whiteBgOpacity > 100) whiteBgOpacity = 100;
             cardBlurEnabled = Boolean.parseBoolean(prop.getProperty("cardBlurEnabled", "true"));
+            // 自定义背景图片
+            backgroundImagePath = prop.getProperty("backgroundImage", null);
+            if (backgroundImagePath != null && backgroundImagePath.isBlank()) backgroundImagePath = null;
+            bgImageOpacity = (int) loadDouble(prop, "bgImageOpacity", 100);
+            if (bgImageOpacity < 0) bgImageOpacity = 0;
+            if (bgImageOpacity > 100) bgImageOpacity = 100;
+            bgImageBlur = (int) loadDouble(prop, "bgImageBlur", 0);
+            if (bgImageBlur < 0) bgImageBlur = 0;
+            if (bgImageBlur > 30) bgImageBlur = 30;
             // 全局快捷键绑定
             hotkeyManager.setBinding(HotkeyManager.PLAY_PAUSE, prop.getProperty("hotkey.PLAY_PAUSE", ""));
             hotkeyManager.setBinding(HotkeyManager.NEXT, prop.getProperty("hotkey.NEXT", ""));
@@ -10458,6 +13491,9 @@ public class PlayerApp extends Application {
             // 工具箱里选过的下载目录 / 分离输出目录，下次进来要沿用
             if (downloadDir != null) prop.setProperty("downloadDir", downloadDir.getAbsolutePath());
             if (separationOutDir != null) prop.setProperty("separationOutDir", separationOutDir.getAbsolutePath());
+            if (backgroundImagePath != null) prop.setProperty("backgroundImage", backgroundImagePath);
+            prop.setProperty("bgImageOpacity", String.valueOf(bgImageOpacity));
+            prop.setProperty("bgImageBlur", String.valueOf(bgImageBlur));
             if (lastPlayedBvid != null) prop.setProperty("lastPlayedBvid", lastPlayedBvid);
             prop.setProperty("lastFolderId", String.valueOf(lastFolderId));
             if (lastFolderTitle != null) prop.setProperty("lastFolderTitle", lastFolderTitle);
@@ -10476,6 +13512,8 @@ public class PlayerApp extends Application {
             prop.setProperty("d3ScreenIndex", String.valueOf(d3ScreenIndex));
             prop.setProperty("lyricAnchor", lyricAnchor);
             prop.setProperty("appTheme", appTheme);
+            // 最近搜索关键词（一行一条）
+            prop.setProperty("searchHistory", String.join("\n", searchHistory));
             prop.setProperty("d3ColorScheme", d3ColorScheme);
             prop.setProperty("d3AnchorX", fmtDouble(d3AnchorX));
             prop.setProperty("d3AutoFlipRotate", String.valueOf(d3AutoFlipRotate));
@@ -10558,9 +13596,9 @@ public class PlayerApp extends Application {
                 lastFolderTitle = folder.title;
                 lastFolderCount = folder.count;
                 lastFolderSeason = folder.season;
-                // 仅当用户确实进过歌单页、且停在收藏夹 tab（0/1）时才更新 tab；
+                // 仅当用户确实进过歌单页、且停在收藏夹/本地歌单 tab（0/1/3）时才更新 tab；
                 // 停在"追番追剧"(2) 或压根没进过歌单页时，保留上次记录的值
-                if (favTabVisited && (currentFavTab == 0 || currentFavTab == 1)) {
+                if (favTabVisited && (currentFavTab == 0 || currentFavTab == 1 || currentFavTab == 3)) {
                     lastFavTab = currentFavTab;
                 }
             }
